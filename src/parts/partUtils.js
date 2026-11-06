@@ -88,6 +88,7 @@ export function normalizePartInvoicesFromRow(p) {
       fileId: inv.fileId ?? null,
       fileName: String(inv.fileName ?? ''),
       fileUrl: String(inv.fileUrl ?? ''),
+      ...(inv.pendingFile ? { pendingFile: inv.pendingFile } : {}),
     }));
   }
   if (p?.invoiceFileId || p?.invoiceNumber || p?.invoiceFileName) {

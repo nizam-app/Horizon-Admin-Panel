@@ -98,6 +98,7 @@ export async function listClaims(token, query = {}) {
     page: data.page ?? 1,
     totalPages: data.totalPages ?? 1,
     statusTotals: data.statusTotals ?? {},
+    pendingEditClaimCount: data.pendingEditClaimCount ?? 0,
   };
 }
 
@@ -148,7 +149,7 @@ export async function patchMemberSubmission(token, id, section, data) {
   });
   const body = await parseJson(res);
   await handleResponse(res, body);
-  return body.claim;
+  return body;
 }
 
 /** 24-char hex MongoDB ObjectId string for claim routes. */
@@ -431,6 +432,85 @@ export async function createPartLine(token, claimId, body) {
   return { part: data.part, claim: data.claim ? claimFromApi(data.claim) : null };
 }
 
+export async function createCashPartJob(token, { customerName, vehicle, part }) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/cash-jobs`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+    body: JSON.stringify({ customerName, vehicle, part }),
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function addCashPartLine(token, jobId, part) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/lines`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+    body: JSON.stringify({ part }),
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function getCashPartLine(token, jobId, partId) {
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/lines/${encodeURIComponent(partId)}`,
+    { headers: { Accept: 'application/json', ...authHdr(token) } },
+  );
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function patchCashPartLine(token, jobId, partId, body) {
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/lines/${encodeURIComponent(partId)}`,
+    {
+      method: 'PATCH',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+      body: JSON.stringify(body),
+    },
+  );
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function deleteCashPartLine(token, jobId, partId) {
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/lines/${encodeURIComponent(partId)}`,
+    { method: 'DELETE', headers: { Accept: 'application/json', ...authHdr(token) } },
+  );
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data;
+}
+
+export async function uploadCashJobFile(token, jobId, file) {
+  const fd = new FormData();
+  fd.append('pdf', file, file.name);
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/files`, {
+    method: 'POST',
+    headers: { ...authHdr(token) },
+    body: fd,
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.file;
+}
+
+export async function deleteCashJobFile(token, jobId, fileId) {
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/parts/cash-jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE', headers: { Accept: 'application/json', ...authHdr(token) } },
+  );
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data;
+}
+
 export async function deletePartLine(token, claimId, partId) {
   const res = await fetch(
     `${requireApiBase()}/v1/admin/parts/${encodeURIComponent(claimId)}/${encodeURIComponent(partId)}`,
@@ -545,7 +625,7 @@ export async function deleteClaim(token, id) {
   return data;
 }
 
-/** OCR parse a scanned buyer PDF — returns draft fields + uploadToken (does not create a claim). */
+/** AI-read a scanned buyer PDF — returns draft fields + uploadToken (does not create a claim). */
 export async function parseBuyerPdf(token, file) {
   const fd = new FormData();
   fd.append('pdf', file, file.name || 'buyer.pdf');
@@ -560,7 +640,7 @@ export async function parseBuyerPdf(token, file) {
 }
 
 /**
- * Create a claim from reviewed OCR draft + prior uploadToken.
+ * Create a claim from a reviewed AI draft + prior uploadToken.
  * Body: { claim: draft sections, uploadToken }
  */
 export async function createClaimFromBuyer(token, { claim, uploadToken }) {
@@ -573,6 +653,78 @@ export async function createClaimFromBuyer(token, { claim, uploadToken }) {
     },
     body: JSON.stringify({ claim, uploadToken }),
   });
+  const data = await parseJson(res);
+  await handleResponse(res, data);
+  return data;
+}
+
+/** Exact member-number lookup. Returns null when no previous buyer exists. */
+export async function lookupBuyerByMemberNumber(token, memberNumber) {
+  const value = String(memberNumber || '').trim();
+  if (value.length < 3) throw new Error('Enter at least 3 characters of the member number');
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/claims/buyers/by-member-number?memberNumber=${encodeURIComponent(value)}`,
+    {
+    headers: { Accept: 'application/json', ...authHdr(token) },
+  });
+  const data = await parseJson(res);
+  if (res.status === 404) return null;
+  await handleResponse(res, data);
+  return data.prefill || null;
+}
+
+/** Save a missing checklist file immediately (licence, photos, signature, and similar). */
+export async function uploadClaimEvidence(token, claimId, kind, file) {
+  const id = normalizeClaimId(claimId);
+  if (!id) throw new Error('Invalid claim id');
+  const fd = new FormData();
+  fd.append('kind', kind);
+  fd.append('file', file, file.name);
+  const res = await fetch(`${requireApiBase()}/v1/admin/claims/${encodeURIComponent(id)}/evidence`, {
+    method: 'POST',
+    headers: { ...authHdr(token) },
+    body: fd,
+  });
+  const data = await parseJson(res);
+  await handleResponse(res, data);
+  return data.claim;
+}
+
+export async function listClaimEditRequests(token, claimId) {
+  const id = normalizeClaimId(claimId);
+  if (!id) throw new Error('Invalid claim id');
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/claims/${encodeURIComponent(id)}/edit-requests?status=pending`,
+    { headers: { Accept: 'application/json', ...authHdr(token) } },
+  );
+  const data = await parseJson(res);
+  await handleResponse(res, data);
+  return Array.isArray(data.requests) ? data.requests : [];
+}
+
+export async function approveClaimEdit(token, claimId, requestId) {
+  const id = normalizeClaimId(claimId);
+  if (!id) throw new Error('Invalid claim id');
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/claims/${encodeURIComponent(id)}/edit-requests/${encodeURIComponent(requestId)}/approve`,
+    { method: 'POST', headers: { Accept: 'application/json', ...authHdr(token) } },
+  );
+  const data = await parseJson(res);
+  await handleResponse(res, data);
+  return data;
+}
+
+export async function rejectClaimEdit(token, claimId, requestId, note = '') {
+  const id = normalizeClaimId(claimId);
+  if (!id) throw new Error('Invalid claim id');
+  const res = await fetch(
+    `${requireApiBase()}/v1/admin/claims/${encodeURIComponent(id)}/edit-requests/${encodeURIComponent(requestId)}/reject`,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+      body: JSON.stringify({ note: String(note || '').slice(0, 500) }),
+    },
+  );
   const data = await parseJson(res);
   await handleResponse(res, data);
   return data;

@@ -31,6 +31,15 @@ export function formatPayPeriodEndingLabel(isoDate) {
   return `Last 7 days ending ${endLabel} (${from} → ${to})`;
 }
 
+export function formatDateRangeLabel(fromIso, toIso) {
+  const fmt = (iso) => {
+    const d = new Date(`${String(iso || '').slice(0, 10)}T12:00:00.000Z`);
+    if (Number.isNaN(d.getTime())) return String(iso || '');
+    return d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  };
+  return `${fmt(fromIso)} – ${fmt(toIso)}`;
+}
+
 export function formatWeekLabel(weekStartIso) {
   const d = new Date(`${weekStartIso}T12:00:00.000Z`);
   return `Week of ${d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`;

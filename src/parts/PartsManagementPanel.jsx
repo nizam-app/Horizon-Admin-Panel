@@ -21,8 +21,10 @@ import { PartLineFields, PartStatusBadge } from './PartLineFields.jsx';
 import {
   applyPartSuggestion,
   catalogLinkSnapshot,
+  removeCashPartInvoiceFile,
   removePartInvoiceFile,
   updatePartInList,
+  uploadCashPartInvoice,
   uploadPartInvoice,
 } from './partsInvoiceHelpers.js';
 import {
@@ -80,6 +82,7 @@ const tableActionBtn =
   'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-2xs font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60';
 
 function claimIdDisplay(row) {
+  if (row?.jobType === 'cash') return 'Cash';
   const ref = claimRefLabel(row);
   if (ref && ref !== '—') return ref;
   return row.claimId ? String(row.claimId).slice(-8) : '—';
@@ -220,6 +223,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   const [addClaimPreview, setAddClaimPreview] = useState(null);
   const [addClaimResolvedId, setAddClaimResolvedId] = useState('');
   const [addClaimLookup, setAddClaimLookup] = useState('idle');
+  const [addMode, setAddMode] = useState('claim');
+  const [cashName, setCashName] = useState('');
+  const [cashVehicle, setCashVehicle] = useState('');
+  const [cashJobId, setCashJobId] = useState('');
+  const [editCashName, setEditCashName] = useState('');
+  const [editCashVehicle, setEditCashVehicle] = useState('');
 
   const canAdd = canAddParts(sessionRole);
   const canEdit = canEditPartLines(sessionRole);
@@ -262,7 +271,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
 
   useEffect(() => {
     const id = normalizeClaimLookupKey(addClaimId);
-    if (!addOpen || !token || !id) {
+    if (!addOpen || addMode !== 'claim' || !token || !id) {
       setAddClaimPreview(null);
       setAddClaimResolvedId('');
       setAddClaimLookup('idle');
@@ -297,7 +306,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
       cancelled = true;
       clearTimeout(t);
     };
-  }, [addOpen, addClaimId, token]);
+  }, [addOpen, addMode, addClaimId, token]);
 
   const openEditModal = async (row) => {
     if (!canEdit) return;
@@ -305,11 +314,19 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     setNextInvoiceNumber('');
     setEditRow(row);
     setEditDraft(normalizePartRow(row.part || {}));
+    setEditCashName(row.jobType === 'cash' ? row.customerName || '' : '');
+    setEditCashVehicle(row.jobType === 'cash' ? row.plateNumber || '' : '');
     setEditOpen(true);
     try {
-      const detail = await api.getPartLine(token, row.claimId, row.partId);
-      setEditRow(detail.part);
-      setEditDraft(normalizePartRow(detail.part?.part || row.part || {}));
+      const detail = row.jobType === 'cash'
+        ? await api.getCashPartLine(token, row.jobId, row.partId)
+        : (await api.getPartLine(token, row.claimId, row.partId)).part;
+      setEditRow(detail);
+      setEditDraft(normalizePartRow(detail?.part || row.part || {}));
+      if (detail?.jobType === 'cash') {
+        setEditCashName(detail.customerName || '');
+        setEditCashVehicle(detail.plateNumber || '');
+      }
     } catch (e) {
       setError(useHrLoadError(e, onAuthError));
     }
@@ -322,11 +339,23 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
       setEditFieldErrors(errors);
       return;
     }
+    if (editRow.jobType === 'cash' && (!editCashName.trim() || !editCashVehicle.trim())) {
+      await alertWarning('Enter the customer name and vehicle for this cash job.');
+      return;
+    }
     setEditFieldErrors(null);
     setEditBusy(true);
     try {
       const body = api.mapPartsForApi([{ ...editDraft, id: editRow.partId }])[0];
-      await api.patchPartLine(token, editRow.claimId, editRow.partId, body);
+      if (editRow.jobType === 'cash') {
+        await api.patchCashPartLine(token, editRow.jobId, editRow.partId, {
+          ...body,
+          customerName: editCashName.trim(),
+          vehicle: editCashVehicle.trim(),
+        });
+      } else {
+        await api.patchPartLine(token, editRow.claimId, editRow.partId, body);
+      }
       setEditOpen(false);
       setEditRow(null);
       await load();
@@ -339,10 +368,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
 
   const removeLine = async () => {
     if (!editRow || !superCrud) return;
-    if (!(await confirmDialog('Delete this part line from the claim?', 'Delete part line?'))) return;
+    const cash = editRow.jobType === 'cash';
+    if (!(await confirmDialog(cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
     setEditBusy(true);
     try {
-      await api.deletePartLine(token, editRow.claimId, editRow.partId);
+      if (cash) await api.deleteCashPartLine(token, editRow.jobId, editRow.partId);
+      else await api.deletePartLine(token, editRow.claimId, editRow.partId);
       setEditOpen(false);
       setEditRow(null);
       await load();
@@ -355,10 +386,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
 
   const deleteRowInline = async (row) => {
     if (!superCrud) return;
-    if (!(await confirmDialog('Delete this part line from the claim?', 'Delete part line?'))) return;
+    const cash = row.jobType === 'cash';
+    if (!(await confirmDialog(cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
     setEditBusy(true);
     try {
-      await api.deletePartLine(token, row.claimId, row.partId);
+      if (cash) await api.deleteCashPartLine(token, row.jobId, row.partId);
+      else await api.deletePartLine(token, row.claimId, row.partId);
       await load();
     } catch (e) {
       await alertError(e?.message || 'Could not delete part');
@@ -367,11 +400,41 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     }
   };
 
+  const clearClaimAdd = () => {
+    setAddClaimId('');
+    setAddClaimRef('');
+    setAddClaimResolvedId('');
+    setAddClaimLookup('idle');
+    setAddClaimPreview(null);
+  };
+
+  const clearCashAdd = () => {
+    setCashName('');
+    setCashVehicle('');
+    setCashJobId('');
+  };
+
+  const switchAddMode = (mode) => {
+    setAddMode(mode);
+    setAddFieldErrors(null);
+    if (mode === 'cash') clearClaimAdd();
+    else clearCashAdd();
+  };
+
   const openAddModal = (seedRow = null) => {
     setAddClaimLookup('idle');
     setAddClaimResolvedId('');
     setAddInvoiceNumber('');
-    if (seedRow) {
+    if (seedRow?.jobType === 'cash') {
+      setAddMode('cash');
+      clearClaimAdd();
+      setCashName(seedRow.customerName || '');
+      setCashVehicle(seedRow.plateNumber || '');
+      setCashJobId(seedRow.jobId || '');
+      setAddDraft(newPartLineFromSharedContext(extractPartSharedContext(registryRowAsPart(seedRow))));
+    } else if (seedRow) {
+      setAddMode('claim');
+      clearCashAdd();
       setAddClaimId(seedRow.claimId || '');
       setAddClaimResolvedId(seedRow.claimId || '');
       setAddClaimLookup(seedRow.claimId ? 'valid' : 'idle');
@@ -382,13 +445,24 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         reference: claimRefLabel(seedRow),
       });
       setAddDraft(newPartLineFromSharedContext(extractPartSharedContext(registryRowAsPart(seedRow))));
+    } else if (lastAddSession?.mode === 'cash' && lastAddSession.jobId) {
+      setAddMode('cash');
+      clearClaimAdd();
+      setCashName(lastAddSession.customerName || '');
+      setCashVehicle(lastAddSession.vehicle || '');
+      setCashJobId(lastAddSession.jobId);
+      setAddDraft(newPartLineFromSharedContext(lastAddSession.shared));
     } else if (lastAddSession?.claimId) {
+      setAddMode('claim');
+      clearCashAdd();
       setAddClaimId(lastAddSession.claimId);
       setAddClaimResolvedId(lastAddSession.claimId);
       setAddClaimLookup('valid');
       setAddClaimRef(lastAddSession.claimRef || '');
       setAddDraft(newPartLineFromSharedContext(lastAddSession.shared));
     } else {
+      setAddMode('claim');
+      clearCashAdd();
       setAddClaimId('');
       setAddClaimRef('');
       setAddDraft(newPartLine());
@@ -397,17 +471,42 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     setAddOpen(true);
   };
 
-  const submitAdd = async ({ addAnother = false } = {}) => {
-    const claimKey = addClaimId.trim();
-    if (!claimKey) {
-      setAddClaimLookup('invalid');
-      await alertWarning('Enter a claim ID from the queue (Mongo ID, HRZ reference, or member code).');
-      return;
+  const attachPendingCashInvoices = async (jobId, partId, draft) => {
+    const pending = (draft.invoices ?? []).filter((inv) => inv?.pendingFile);
+    if (!pending.length || !jobId || !partId) return;
+    const saved = (draft.invoices ?? []).filter((inv) => !inv?.pendingFile);
+    const uploaded = [];
+    for (const inv of pending) {
+      const fileRow = await uploadCashPartInvoice({
+        token,
+        jobId,
+        file: inv.pendingFile,
+        invoiceNumber: inv.invoiceNumber,
+      });
+      uploaded.push(fileRow);
     }
-    if (addClaimLookup === 'invalid' || (addClaimLookup !== 'valid' && !addClaimResolvedId)) {
-      setAddClaimLookup('invalid');
-      await alertWarning('Claim not found. Check the ID and try again.');
-      return;
+    const body = api.mapPartsForApi([{ ...draft, id: partId, invoices: [...saved, ...uploaded] }])[0];
+    await api.patchCashPartLine(token, jobId, partId, body);
+  };
+
+  const submitAdd = async ({ addAnother = false } = {}) => {
+    if (addMode === 'cash') {
+      if (!cashName.trim() || !cashVehicle.trim()) {
+        await alertWarning('Enter the customer name and vehicle for this cash job.');
+        return;
+      }
+    } else {
+      const claimKey = addClaimId.trim();
+      if (!claimKey) {
+        setAddClaimLookup('invalid');
+        await alertWarning('Enter a claim ID from the queue (Mongo ID, HRZ reference, or member code).');
+        return;
+      }
+      if (addClaimLookup === 'invalid' || (addClaimLookup !== 'valid' && !addClaimResolvedId)) {
+        setAddClaimLookup('invalid');
+        await alertWarning('Claim not found. Check the ID and try again.');
+        return;
+      }
     }
     const { valid, errors } = validatePartLineDraft(addDraft);
     if (!valid) {
@@ -417,13 +516,54 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     setAddFieldErrors(null);
     setAddBusy(true);
     try {
-      const body = api.mapPartsForApi([addDraft])[0];
-      const claimIdForApi = addClaimResolvedId || claimKey;
-      await api.createPartLine(token, claimIdForApi, body);
+      const draftForApi = {
+        ...addDraft,
+        invoices: (addDraft.invoices ?? []).filter((inv) => !inv?.pendingFile),
+      };
+      const body = api.mapPartsForApi([draftForApi])[0];
       const shared = extractPartSharedContext(addDraft);
-      const claimId = addClaimResolvedId || claimKey;
-      const claimRef = addClaimRef || claimId.slice(-8);
-      setLastAddSession({ claimId, claimRef, shared });
+      if (addMode === 'cash') {
+        const created = cashJobId
+          ? await api.addCashPartLine(token, cashJobId, body)
+          : await api.createCashPartJob(token, {
+              customerName: cashName.trim(),
+              vehicle: cashVehicle.trim(),
+              part: body,
+            });
+        const jobId = created.jobId || cashJobId;
+        setCashJobId(jobId);
+        try {
+          await attachPendingCashInvoices(jobId, created.partId, addDraft);
+        } catch (uploadErr) {
+          await alertError(uploadErr?.message || 'The part was saved, but the invoice could not be uploaded. Use Edit to attach it.');
+          if (addAnother) setAddDraft(newPartLineFromSharedContext(shared));
+          else {
+            setAddOpen(false);
+            setAddDraft(newPartLine());
+            clearClaimAdd();
+            clearCashAdd();
+          }
+          setAddInvoiceNumber('');
+          await load();
+          return;
+        }
+        setLastAddSession({
+          mode: 'cash',
+          jobId,
+          customerName: cashName.trim(),
+          vehicle: cashVehicle.trim(),
+          shared,
+        });
+      } else {
+        const claimIdForApi = addClaimResolvedId || addClaimId.trim();
+        await api.createPartLine(token, claimIdForApi, body);
+        setLastAddSession({
+          mode: 'claim',
+          claimId: claimIdForApi,
+          claimRef: addClaimRef || claimIdForApi.slice(-8),
+          shared,
+        });
+      }
       if (addAnother) {
         setAddDraft(newPartLineFromSharedContext(shared));
         setAddInvoiceNumber('');
@@ -431,8 +571,8 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
       } else {
         setAddOpen(false);
         setAddDraft(newPartLine());
-        setAddClaimId('');
-        setAddClaimRef('');
+        clearClaimAdd();
+        clearCashAdd();
         setAddInvoiceNumber('');
         await load();
       }
@@ -471,12 +611,19 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     if (!file || !editRow) return;
     setInvoiceBusy(true);
     try {
-      const inv = await uploadPartInvoice({
-        token,
-        claimId: editRow.claimId,
-        file,
-        invoiceNumber: nextInvoiceNumber,
-      });
+      const inv = editRow.jobType === 'cash'
+        ? await uploadCashPartInvoice({
+            token,
+            jobId: editRow.jobId,
+            file,
+            invoiceNumber: nextInvoiceNumber,
+          })
+        : await uploadPartInvoice({
+            token,
+            claimId: editRow.claimId,
+            file,
+            invoiceNumber: nextInvoiceNumber,
+          });
       setEditDraft((d) =>
         normalizePartRow({
           ...d,
@@ -494,18 +641,39 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   const handleAddUpload = async (ev) => {
     const file = ev.target.files?.[0];
     ev.target.value = '';
-    if (!file || !addClaimResolvedId) {
+    if (!file) return;
+    if (addMode === 'claim' && !addClaimResolvedId) {
       await alertWarning('Enter a valid claim ID before uploading an invoice PDF.');
+      return;
+    }
+    if (addMode === 'cash' && (!cashName.trim() || !cashVehicle.trim())) {
+      await alertWarning('Enter the customer name and vehicle before uploading an invoice PDF.');
       return;
     }
     setInvoiceBusy(true);
     try {
-      const inv = await uploadPartInvoice({
-        token,
-        claimId: addClaimResolvedId || addClaimId.trim(),
-        file,
-        invoiceNumber: addInvoiceNumber,
-      });
+      const inv = addMode === 'cash' && cashJobId
+        ? await uploadCashPartInvoice({
+            token,
+            jobId: cashJobId,
+            file,
+            invoiceNumber: addInvoiceNumber,
+          })
+        : addMode === 'cash'
+          ? {
+              id: `pending-${Date.now()}`,
+              invoiceNumber: addInvoiceNumber,
+              fileId: '',
+              fileName: file.name,
+              fileUrl: '',
+              pendingFile: file,
+            }
+          : await uploadPartInvoice({
+              token,
+              claimId: addClaimResolvedId || addClaimId.trim(),
+              file,
+              invoiceNumber: addInvoiceNumber,
+            });
       setAddDraft((p) =>
         normalizePartRow({
           ...p,
@@ -521,6 +689,9 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   };
 
   const addClaimReady = Boolean(addClaimId.trim() && addClaimLookup === 'valid' && addClaimResolvedId);
+  const addReady = addMode === 'cash'
+    ? Boolean(cashName.trim() && cashVehicle.trim() && validatePartLineDraft(addDraft).valid)
+    : addClaimReady;
 
   const stats = useMemo(() => {
     const s = summary || {};
@@ -682,7 +853,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                 </tr>
               ) : (
                 rows.map((row) => (
-                  <tr key={`${row.claimId}-${row.partId}`} className="hover:bg-zinc-50/60">
+                  <tr key={`${row.jobType || 'claim'}-${row.jobId || row.claimId}-${row.partId}`} className="hover:bg-zinc-50/60">
                     <td className="px-3 py-2.5 font-mono text-xs text-zinc-800">{claimIdDisplay(row)}</td>
                     <td className="px-3 py-2.5 text-zinc-800">{row.plateNumber || '—'}</td>
                     <td className="px-3 py-2.5 text-zinc-800">{row.customerName || '—'}</td>
@@ -764,12 +935,25 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   Fix required fields below before saving.
                 </div>
               ) : null}
-              <ClaimContextCard
-                reference={claimIdDisplay(editRow)}
-                plateNumber={editRow.plateNumber}
-                customerName={editRow.customerName}
-                mongoId={editRow.claimId}
-              />
+              {editRow.jobType === 'cash' ? (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className={labelClass}>Name</span>
+                    <input className={`${purchaseInputClass} mt-1`} value={editCashName} onChange={(e) => setEditCashName(e.target.value)} />
+                  </label>
+                  <label className="block">
+                    <span className={labelClass}>Vehicle</span>
+                    <input className={`${purchaseInputClass} mt-1`} value={editCashVehicle} onChange={(e) => setEditCashVehicle(e.target.value)} />
+                  </label>
+                </div>
+              ) : (
+                <ClaimContextCard
+                  reference={claimIdDisplay(editRow)}
+                  plateNumber={editRow.plateNumber}
+                  customerName={editRow.customerName}
+                  mongoId={editRow.claimId}
+                />
+              )}
               <PartLineFields
                 part={editDraft}
                 token={token}
@@ -797,7 +981,11 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                 }
                 onRemoveInvoice={async (invoiceId) => {
                   const inv = (editDraft.invoices ?? []).find((r) => r.id === invoiceId);
-                  await removePartInvoiceFile({ token, claimId: editRow.claimId, fileId: inv?.fileId });
+                  if (editRow.jobType === 'cash') {
+                    await removeCashPartInvoiceFile({ token, jobId: editRow.jobId, fileId: inv?.fileId });
+                  } else {
+                    await removePartInvoiceFile({ token, claimId: editRow.claimId, fileId: inv?.fileId });
+                  }
                   setEditDraft((p) =>
                     normalizePartRow({
                       ...p,
@@ -809,7 +997,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 p-4">
               <div className="flex flex-wrap gap-2">
-                {onOpenClaim ? (
+                {onOpenClaim && editRow.jobType !== 'cash' ? (
                   <button
                     type="button"
                     className={hrSecondaryBtn}
@@ -849,7 +1037,9 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4">
           <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-sheet-lg">
             <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-3">
-              <h3 className="font-display text-base font-semibold text-zinc-950">Add part to claim</h3>
+              <h3 className="font-display text-base font-semibold text-zinc-950">
+                {addMode === 'cash' ? 'Add part to cash job' : 'Add part to claim'}
+              </h3>
               <button type="button" onClick={() => setAddOpen(false)} className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100">
                 <X className="h-5 w-5" />
               </button>
@@ -860,23 +1050,62 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   Fix required fields below before adding.
                 </div>
               ) : null}
-              <ClaimContextCard
-                reference={addClaimRef || addClaimPreview?.reference || ''}
-                plateNumber={addClaimPreview?.plateNumber}
-                customerName={addClaimPreview?.customerName}
-                mongoId={addClaimId}
-                mongoEditable
-                claimInputInvalid={addClaimLookup === 'invalid'}
-                claimLookupLoading={addClaimLookup === 'loading'}
-                onMongoIdChange={(value) => {
-                  setAddClaimId(value);
-                  if (!String(value).trim()) {
-                    setAddClaimRef('');
-                    setAddClaimResolvedId('');
-                    setAddClaimLookup('idle');
-                  }
-                }}
-              />
+              <div className="grid grid-cols-2 gap-2 rounded-xl bg-zinc-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => switchAddMode('claim')}
+                  className={`h-9 rounded-lg text-2xs font-semibold ${addMode === 'claim' ? 'bg-white text-zinc-950 shadow-sm' : 'text-zinc-600'}`}
+                >
+                  Claim job
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchAddMode('cash')}
+                  className={`h-9 rounded-lg text-2xs font-semibold ${addMode === 'cash' ? 'bg-white text-zinc-950 shadow-sm' : 'text-zinc-600'}`}
+                >
+                  Cash job
+                </button>
+              </div>
+              {addMode === 'cash' ? (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className={labelClass}>Name</span>
+                    <input
+                      className={`${purchaseInputClass} mt-1`}
+                      value={cashName}
+                      onChange={(e) => setCashName(e.target.value)}
+                      placeholder="Customer name"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className={labelClass}>Vehicle</span>
+                    <input
+                      className={`${purchaseInputClass} mt-1`}
+                      value={cashVehicle}
+                      onChange={(e) => setCashVehicle(e.target.value)}
+                      placeholder="Plate or vehicle"
+                    />
+                  </label>
+                </div>
+              ) : (
+                <ClaimContextCard
+                  reference={addClaimRef || addClaimPreview?.reference || ''}
+                  plateNumber={addClaimPreview?.plateNumber}
+                  customerName={addClaimPreview?.customerName}
+                  mongoId={addClaimId}
+                  mongoEditable
+                  claimInputInvalid={addClaimLookup === 'invalid'}
+                  claimLookupLoading={addClaimLookup === 'loading'}
+                  onMongoIdChange={(value) => {
+                    setAddClaimId(value);
+                    if (!String(value).trim()) {
+                      setAddClaimRef('');
+                      setAddClaimResolvedId('');
+                      setAddClaimLookup('idle');
+                    }
+                  }}
+                />
+              )}
               <section
                 className={`rounded-xl border border-zinc-200/90 p-4 ${addRepeatContext ? 'border-indigo-200/50 bg-indigo-50/20' : 'bg-zinc-50/30'}`}
               >
@@ -929,8 +1158,10 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                     }
                     onRemoveInvoice={async (invoiceId) => {
                       const inv = (addDraft.invoices ?? []).find((r) => r.id === invoiceId);
-                      if (addClaimResolvedId) {
-                        await removePartInvoiceFile({ token, claimId: addClaimResolvedId, fileId: inv?.fileId });
+                      if (addMode === 'cash' && cashJobId && inv?.fileId) {
+                        await removeCashPartInvoiceFile({ token, jobId: cashJobId, fileId: inv.fileId });
+                      } else if (addClaimResolvedId && inv?.fileId) {
+                        await removePartInvoiceFile({ token, claimId: addClaimResolvedId, fileId: inv.fileId });
                       }
                       setAddDraft((p) =>
                         normalizePartRow({
@@ -947,13 +1178,13 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
               <button type="button" className={hrSecondaryBtn} onClick={() => setAddOpen(false)}>Cancel</button>
               <button
                 type="button"
-                disabled={addBusy || !addClaimReady}
+                disabled={addBusy || !addReady}
                 className={hrSecondaryBtn}
                 onClick={() => submitAdd({ addAnother: true })}
               >
                 {addBusy ? 'Adding…' : 'Add part & add another'}
               </button>
-              <button type="button" disabled={addBusy || !addClaimReady} className={hrPrimaryBtn} onClick={() => submitAdd()}>
+              <button type="button" disabled={addBusy || !addReady} className={hrPrimaryBtn} onClick={() => submitAdd()}>
                 {addBusy ? 'Adding…' : 'Add part'}
               </button>
             </div>

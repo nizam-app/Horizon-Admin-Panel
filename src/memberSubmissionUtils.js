@@ -118,7 +118,7 @@ export function prepareSectionForSave(section, draft, baseline) {
       };
     }
     case 'declaration': {
-      const { signatureDataUrl: _sig, ...rest } = draft;
+      const { signatureDataUrl: _sig, signatureUrl: _url, ...rest } = draft;
       return rest;
     }
     default:
@@ -312,6 +312,7 @@ export function buildDeclarationDraft(src) {
     typedName: d.typedName ?? '',
     date: d.date ?? '',
     signatureDataUrl: d.signatureDataUrl ?? '',
+    signatureUrl: d.signatureUrl ?? '',
   };
 }
 

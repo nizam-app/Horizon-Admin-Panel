@@ -12,7 +12,7 @@ import {
   hrSecondaryBtn,
 } from './hr/HrUi.jsx';
 import { formatMoney, formatMoneyPerHour } from './hr/money.js';
-import { formatPayPeriodEndingLabel, formatWeekLabel, mondayWeekStart, payPeriodRangeEnding } from './hr/payrollUtils.js';
+import { formatDateRangeLabel, formatWeekLabel, mondayWeekStart, payPeriodRangeEnding } from './hr/payrollUtils.js';
 import { useHrLoadError } from './hrPanelUtils.js';
 import { alertError, alertSuccess, confirmDelete } from './swal.js';
 
@@ -30,10 +30,13 @@ export function SalariesPanel({ token, onAuthError }) {
   const [error, setError] = useState('');
   const [downloading, setDownloading] = useState(false);
 
-  const [filterWeekDate, setFilterWeekDate] = useState(localTodayIso());
+  const initialRange = payPeriodRangeEnding(localTodayIso());
+  const [filterFrom, setFilterFrom] = useState(initialRange.from);
+  const [filterTo, setFilterTo] = useState(initialRange.to);
   const [filterEmployeeId, setFilterEmployeeId] = useState('');
 
-  const filterRange = useMemo(() => payPeriodRangeEnding(filterWeekDate), [filterWeekDate]);
+  const rangeInvalid = Boolean(filterFrom && filterTo && filterFrom > filterTo);
+  const filterRange = useMemo(() => ({ from: filterFrom, to: filterTo }), [filterFrom, filterTo]);
 
   const [form, setForm] = useState({
     employeeId: '',
@@ -48,20 +51,20 @@ export function SalariesPanel({ token, onAuthError }) {
   const employeeRecord = (id) => employees.find((e) => e.id === id);
 
   const load = useCallback(async () => {
-    if (!token) return;
+    if (!token || !filterFrom || !filterTo || filterFrom > filterTo) return;
     setLoading(true);
     setError('');
     try {
       const [empOut, salOut, payrollOut] = await Promise.all([
         api.listEmployees(token, { status: 'active' }),
         api.listSalaries(token, {
-          from: filterRange.from,
-          to: filterRange.to,
+          from: filterFrom,
+          to: filterTo,
           employeeId: filterEmployeeId || undefined,
         }),
         api.fetchPayrollSummary(token, {
-          from: filterRange.from,
-          to: filterRange.to,
+          from: filterFrom,
+          to: filterTo,
           employeeId: filterEmployeeId || undefined,
         }),
       ]);
@@ -75,7 +78,7 @@ export function SalariesPanel({ token, onAuthError }) {
     } finally {
       setLoading(false);
     }
-  }, [token, onAuthError, filterRange, filterEmployeeId]);
+  }, [token, onAuthError, filterFrom, filterTo, filterEmployeeId]);
 
   useEffect(() => {
     load();
@@ -161,7 +164,7 @@ export function SalariesPanel({ token, onAuthError }) {
   }, [byWeek]);
 
   const onDownload = async () => {
-    if (!token) return;
+    if (!token || rangeInvalid) return;
     setDownloading(true);
     setError('');
     try {
@@ -189,12 +192,17 @@ export function SalariesPanel({ token, onAuthError }) {
       ) : null}
 
       <div className={hrCardClass}>
-        <HrFilterBar meta={loading ? 'Loading…' : formatPayPeriodEndingLabel(filterWeekDate)}>
+        <HrFilterBar
+          meta={rangeInvalid ? null : loading ? 'Loading…' : formatDateRangeLabel(filterFrom, filterTo)}
+        >
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-12">
-            <HrField label="Period end date" className="lg:col-span-4">
-              <HrDateInput value={filterWeekDate} onChange={(ev) => setFilterWeekDate(ev.target.value)} />
+            <HrField label="From" className="lg:col-span-3">
+              <HrDateInput value={filterFrom} onChange={(ev) => setFilterFrom(ev.target.value)} />
             </HrField>
-            <HrField label="Employee" className="lg:col-span-4">
+            <HrField label="To" className="lg:col-span-3">
+              <HrDateInput value={filterTo} onChange={(ev) => setFilterTo(ev.target.value)} />
+            </HrField>
+            <HrField label="Employee" className="lg:col-span-3">
               <HrSelect value={filterEmployeeId} onChange={(ev) => setFilterEmployeeId(ev.target.value)}>
                 <option value="">All employees</option>
                 {employees.map((e) => (
@@ -204,16 +212,16 @@ export function SalariesPanel({ token, onAuthError }) {
                 ))}
               </HrSelect>
             </HrField>
-            <div className="flex items-end gap-2 lg:col-span-4">
-              <button type="button" onClick={onDownload} disabled={downloading} className={hrSecondaryBtn}>
+            <div className="flex items-end gap-2 lg:col-span-3">
+              <button type="button" onClick={onDownload} disabled={downloading || rangeInvalid} className={hrSecondaryBtn}>
                 <Download className="h-3.5 w-3.5" aria-hidden />
                 {downloading ? 'Preparing…' : 'Download statement'}
               </button>
             </div>
           </div>
-          <p className="text-2xs text-zinc-500">
-            Range {filterRange.from} → {filterRange.to}
-          </p>
+          {rangeInvalid ? (
+            <p className="text-2xs font-medium text-rose-700">From must be on or before To.</p>
+          ) : null}
         </HrFilterBar>
 
         <div className="overflow-x-auto">

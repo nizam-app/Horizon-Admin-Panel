@@ -1,6 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
 import { DamageDiagramViewer } from './DamageDiagramViewer.jsx';
 import {
+  buildAllSubmissionDrafts,
   mergeAttachmentLists,
   normalizeWitnesses,
   resolveDamageDiagramFromDamage,
@@ -9,7 +10,6 @@ import {
 } from './memberSubmissionUtils.js';
 import { MemberSubmissionEditPanel } from './MemberSubmissionEditPanel.jsx';
 import * as api from './api.js';
-import { confirmDialog } from './swal.js';
 
 function resolveFileHref(urlOrDataUrl) {
   const value = String(urlOrDataUrl || '').trim();
@@ -422,81 +422,225 @@ function MemberSubmissionView({ claimItem }) {
         ]}
       />
 
-      <SubmissionImage label="Signature" src={src.declaration?.signatureDataUrl} />
+      <SubmissionImage
+        label="Signature"
+        src={src.declaration?.signatureUrl || (String(src.declaration?.signatureDataUrl || '').startsWith('data:image/svg') ? '' : src.declaration?.signatureDataUrl)}
+      />
     </div>
   );
 }
 
-export function MemberSubmissionPanel({ claimItem, readOnly = true, onSaveSection, onDirtyChange }) {
-  const [editing, setEditing] = useState(false);
-  const [editDirty, setEditDirty] = useState(false);
-  const updateDirty = useCallback((dirty) => {
-    setEditDirty(Boolean(dirty));
-    onDirtyChange?.(Boolean(dirty));
-  }, [onDirtyChange]);
-  const leaveEditMode = async () => {
-    if (
-      editDirty &&
-      !(await confirmDialog(
-        'You have unsaved member submission changes. Discard them and return to review?',
-        'Discard changes?',
-      ))
-    ) {
+const SECTION_LABELS = {
+  checklist: 'Checklist',
+  memberVehicle: 'Vehicle',
+  driver: 'Driver',
+  incident: 'Incident',
+  damage: 'Damage',
+  otherParties: 'Other parties',
+  witnessDetails: 'Witnesses',
+  declaration: 'Declaration',
+};
+
+const FILE_KEY = /attachment|signature|diagram|photo|marker|stroke|dataurl|points/i;
+
+function fieldLabel(path) {
+  return String(path || 'Value')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^./, (char) => char.toUpperCase());
+}
+
+function showValue(value) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (Array.isArray(value)) return value.map((item) => (item == null ? '' : String(item))).filter(Boolean).join(', ') || '—';
+  return String(value);
+}
+
+function flattenFields(value, prefix, out) {
+  if (value == null || typeof value !== 'object') {
+    out.set(prefix || 'Value', showValue(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.every((item) => item == null || typeof item !== 'object')) {
+      out.set(prefix || 'Value', showValue(value));
       return;
     }
-    updateDirty(false);
-    setEditing(false);
-  };
-  if (!readOnly && onSaveSection && editing) {
-    return (
-      <div className="space-y-4">
-        <div className="flex flex-col gap-3 rounded-xl border border-amber-200/90 bg-amber-50/70 p-4 shadow-inner sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h3 className="text-[13px] font-semibold text-amber-950">Editing member submission</h3>
-            <p className="mt-1 text-sm leading-relaxed text-amber-900/80">
-              Save or discard changes before moving to another claim area.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {editDirty ? (
-              <span className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-2xs font-semibold uppercase tracking-wider text-amber-900">
-                Unsaved changes
-              </span>
-            ) : null}
-          <button
-            type="button"
-            onClick={() => void leaveEditMode()}
-            className="inline-flex h-9 items-center rounded-lg border border-zinc-200 bg-white px-3 text-2xs font-semibold text-zinc-800 shadow-sm transition hover:bg-zinc-50"
-          >
-            Back to review
-          </button>
-          </div>
-        </div>
-        <MemberSubmissionEditPanel claimItem={claimItem} onSaveSection={onSaveSection} onDirtyChange={updateDirty} />
-      </div>
-    );
+    value.forEach((item, index) => flattenFields(item, `${prefix} ${index + 1}`.trim(), out));
+    return;
   }
+  Object.entries(value).forEach(([key, child]) => {
+    if (FILE_KEY.test(key)) return;
+    const next = prefix ? `${prefix} ${fieldLabel(key)}` : fieldLabel(key);
+    flattenFields(child, next, out);
+  });
+}
+
+function fileCount(value) {
+  let count = 0;
+  const walk = (node, key = '') => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      if (FILE_KEY.test(key)) count += node.length;
+      else node.forEach((item) => walk(item, key));
+      return;
+    }
+    Object.entries(node).forEach(([childKey, child]) => walk(child, childKey));
+  };
+  walk(value);
+  return count;
+}
+
+function sectionCurrent(claimItem, section) {
+  const drafts = buildAllSubmissionDrafts(claimItem);
+  return drafts[section];
+}
+
+function sectionProposed(section, proposedData) {
+  if (section === 'otherParties') return proposedData?.otherParties || [];
+  if (section === 'witnessDetails') return proposedData?.witnessDetails || proposedData || [];
+  return proposedData;
+}
+
+function changedFields(current, proposed) {
+  const left = new Map();
+  const right = new Map();
+  flattenFields(current, '', left);
+  flattenFields(proposed, '', right);
+  const rows = [];
+  const keys = new Set([...left.keys(), ...right.keys()]);
+  keys.forEach((key) => {
+    const from = left.get(key) ?? '—';
+    const to = right.get(key) ?? '—';
+    if (from !== to) rows.push({ label: key, current: from, proposed: to });
+  });
+  const fromFiles = fileCount(current);
+  const toFiles = fileCount(proposed);
+  if (fromFiles !== toFiles) {
+    rows.push({ label: 'Files', current: String(fromFiles), proposed: String(toFiles) });
+  }
+  return rows.slice(0, 24);
+}
+
+function EditRequestBanner({ requests, role, onDecideEdit, claimItem }) {
+  const rows = Array.isArray(requests) ? requests : [];
+  const [notes, setNotes] = useState({});
+  const [busyId, setBusyId] = useState('');
+  const isSuper = role === 'super_admin';
+  if (!rows.length) return null;
+  const decide = async (requestId, action) => {
+    if (!onDecideEdit || busyId) return;
+    setBusyId(requestId);
+    try {
+      await onDecideEdit(requestId, action, action === 'reject' ? notes[requestId] || '' : '');
+    } finally {
+      setBusyId('');
+    }
+  };
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+        <p className="text-sm font-semibold text-amber-950">
+          {isSuper ? 'Claim form edits waiting for your approval' : 'Waiting for approval'}
+        </p>
+        <p className="mt-1 text-2xs text-amber-900/80">
+          {isSuper
+            ? 'Compare the live claim with the proposed change, then approve or reject each section.'
+            : 'A super admin still needs to approve these changes. The live claim is unchanged.'}
+        </p>
+      </div>
+      {rows.map((request) => {
+        const changes = changedFields(sectionCurrent(claimItem, request.section), sectionProposed(request.section, request.proposedData));
+        const who = request.requestedBy?.displayName || request.requestedBy?.email || 'Admin';
+        return (
+          <article key={request.id} className="overflow-hidden rounded-xl border border-amber-200/90 bg-white shadow-inner">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-amber-100 bg-amber-50/60 px-4 py-3">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-950">{SECTION_LABELS[request.section] || request.section}</h3>
+                <p className="mt-0.5 text-2xs text-zinc-600">Sent by {who}</p>
+              </div>
+              {isSuper && onDecideEdit ? (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busyId === request.id}
+                    onClick={() => void decide(request.id, 'approve')}
+                    className="h-8 rounded-lg bg-indigo-600 px-2.5 text-2xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === request.id}
+                    onClick={() => void decide(request.id, 'reject')}
+                    className="h-8 rounded-lg border border-rose-200 bg-white px-2.5 text-2xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                  >
+                    Reject
+                  </button>
+                </div>
+              ) : (
+                <span className="text-2xs font-semibold uppercase tracking-wide text-amber-800">Pending</span>
+              )}
+            </div>
+            {changes.length ? (
+              <div className="divide-y divide-zinc-100">
+                {changes.map((row) => (
+                  <div key={row.label} className="grid gap-2 px-4 py-2.5 sm:grid-cols-[minmax(0,180px)_1fr_1fr] sm:items-start">
+                    <p className="text-2xs font-semibold uppercase tracking-wider text-zinc-500">{row.label}</p>
+                    <p className="text-sm text-zinc-500"><span className="mr-1 text-2xs uppercase tracking-wide">Now</span>{row.current}</p>
+                    <p className="text-sm font-medium text-zinc-900"><span className="mr-1 text-2xs font-semibold uppercase tracking-wide text-indigo-700">Proposed</span>{row.proposed}</p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="px-4 py-3 text-sm text-zinc-500">No text changes in this section.</p>
+            )}
+            {isSuper && onDecideEdit ? (
+              <div className="border-t border-zinc-100 px-4 py-3">
+                <label className="block text-2xs font-semibold uppercase tracking-wider text-zinc-500">
+                  Reject note
+                  <input
+                    value={notes[request.id] || ''}
+                    onChange={(event) => setNotes((curr) => ({ ...curr, [request.id]: event.target.value }))}
+                    placeholder="Optional"
+                    className="mt-1 w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/15"
+                  />
+                </label>
+              </div>
+            ) : null}
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+export function MemberSubmissionPanel({
+  claimItem,
+  readOnly = true,
+  onSaveSection,
+  onDirtyChange,
+  role,
+  editRequests = [],
+  onDecideEdit,
+}) {
+  const canEdit = !readOnly && Boolean(onSaveSection);
   return (
     <div className="space-y-4">
-      {!readOnly && onSaveSection ? (
-        <div className="flex flex-col gap-3 rounded-xl border border-zinc-200/90 bg-white p-4 shadow-inner sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h3 className="text-[13px] font-semibold text-zinc-900">Member submission review</h3>
-            <p className="mt-1 text-sm text-zinc-600">Review the submitted data first. Edit only when a field needs correction.</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              updateDirty(false);
-              setEditing(true);
-            }}
-            className="inline-flex h-9 w-fit items-center rounded-lg bg-indigo-600 px-3 text-2xs font-semibold text-white shadow-sm transition hover:bg-indigo-500"
-          >
-            Edit submission
-          </button>
-        </div>
-      ) : null}
-      <MemberSubmissionView claimItem={claimItem} />
+      <EditRequestBanner requests={editRequests} role={role} onDecideEdit={onDecideEdit} claimItem={claimItem} />
+      {canEdit ? (
+        <MemberSubmissionEditPanel
+          claimItem={claimItem}
+          onSaveSection={onSaveSection}
+          onDirtyChange={onDirtyChange}
+          requiresApproval={role === 'admin'}
+        />
+      ) : (
+        <MemberSubmissionView claimItem={claimItem} />
+      )}
     </div>
   );
 }

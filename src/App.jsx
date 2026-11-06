@@ -560,6 +560,22 @@ function hasValue(raw) {
   return String(raw).trim().length > 0;
 }
 
+function isRealSignature(value) {
+  const s = String(value || '').trim().toLowerCase();
+  if (!s || s.startsWith('data:image/svg') || s.includes('.svg')) return false;
+  if (s.startsWith('data:image/png') || s.startsWith('data:image/jpeg') || s.startsWith('data:image/jpg') || s.startsWith('data:image/webp')) {
+    return true;
+  }
+  if (s.startsWith('http://') || s.startsWith('https://') || s.startsWith('/uploads')) return true;
+  return false;
+}
+
+function realSignatureSrc(url, dataUrl) {
+  if (isRealSignature(url)) return url;
+  if (isRealSignature(dataUrl)) return dataUrl;
+  return '';
+}
+
 function claimDocumentChecklist(item) {
   const { payload, data, src, submission } = submissionSource(item);
   const checklist = { ...(submission.checklist || {}), ...(src.checklist || {}) };
@@ -574,7 +590,10 @@ function claimDocumentChecklist(item) {
   const detailPhotos = mergeAttachmentLists(diagram.detailPhotos);
   const sketchUploads = mergeAttachmentLists(src.accidentSketch?.attachments);
   const policeReported = yesish(data.driver?.policeReported || src.driver?.policeReported);
+  const policeFiles = mergeAttachmentLists(src.policeReportAttachments, submission.policeReportAttachments);
   const signatureDataUrl = src.declaration?.signatureDataUrl || data.declaration?.signatureDataUrl;
+  const signatureUrl = src.declaration?.signatureUrl || data.declaration?.signatureUrl;
+  const diagramPhoto = diagram.diagramPhoto;
   const sketchImage = src.accidentSketch?.diagramDataUrl;
 
   const rows = [
@@ -603,7 +622,10 @@ function claimDocumentChecklist(item) {
       id: 'damageMap',
       label: 'Damage diagram',
       required: true,
-      complete: damageResolved.markers.length > 0 || damageResolved.strokes.length > 0,
+      complete:
+        damageResolved.markers.length > 0 ||
+        damageResolved.strokes.length > 0 ||
+        Boolean(diagramPhoto?.url || diagramPhoto?.fileUrl || diagramPhoto?.dataUrl),
       detail:
         damageResolved.markers.length || damageResolved.strokes.length
           ? `${damageResolved.markers.length} marker(s), ${damageResolved.strokes.length} drawing(s)`
@@ -613,15 +635,15 @@ function claimDocumentChecklist(item) {
       id: 'signature',
       label: 'Declaration signature',
       required: true,
-      complete: typeof signatureDataUrl === 'string' && signatureDataUrl.startsWith('data:image/'),
-      detail: signatureDataUrl ? 'signed' : '',
+      complete: isRealSignature(signatureUrl) || isRealSignature(signatureDataUrl),
+      detail: isRealSignature(signatureUrl) || isRealSignature(signatureDataUrl) ? 'signed' : '',
     },
     {
       id: 'policeReport',
       label: 'Police report',
       required: policeReported,
-      complete: !policeReported || resolveChecklistFlag(checklist, 'policeReport'),
-      detail: policeReported ? 'reported to police' : 'not required',
+      complete: !policeReported || policeFiles.length > 0 || resolveChecklistFlag(checklist, 'policeReport'),
+      detail: policeFiles.length ? `${policeFiles.length} file(s)` : policeReported ? 'reported to police' : 'not required',
     },
     {
       id: 'taxiAuthority',
@@ -679,7 +701,12 @@ function claimEvidenceGroups(item) {
     pushFiles(`party-${index}-back`, `Other party ${index + 1} licence - back`, mergeAttachmentLists(party.licenceBackAttachments), 'parties');
   });
 
-  pushImage('signature', 'Declaration signature', src.declaration?.signatureDataUrl || data.declaration?.signatureDataUrl, 'signature');
+  pushImage(
+    'signature',
+    'Declaration signature',
+    realSignatureSrc(src.declaration?.signatureUrl || data.declaration?.signatureUrl, src.declaration?.signatureDataUrl || data.declaration?.signatureDataUrl),
+    'signature',
+  );
   return groups;
 }
 
@@ -984,6 +1011,8 @@ function App() {
   const [totalPages, setTotalPages] = useState(1);
   const [totalClaims, setTotalClaims] = useState(0);
   const [statusTotals, setStatusTotals] = useState({});
+  const [pendingEditClaimCount, setPendingEditClaimCount] = useState(0);
+  const [editRequests, setEditRequests] = useState([]);
   const [activeWorkspace, setActiveWorkspace] = useState('claims');
   const PAGE_SIZE = 20;
 
@@ -1194,12 +1223,76 @@ function App() {
       }
       const claimId = claimMongoId(selectedClaim);
       if (!claimId) throw new Error('Invalid claim id');
-      const updated = await api.patchMemberSubmission(session.token, claimId, section, data);
-      applyClaimFromServer(updated);
-      return updated;
+      const result = await api.patchMemberSubmission(session.token, claimId, section, data);
+      if (!result?.pending && result?.claim) applyClaimFromServer(result.claim);
+      if (result?.pending && result.request) {
+        setEditRequests((rows) => [result.request, ...rows.filter((row) => row.section !== result.request.section)]);
+      } else if (result?.section) {
+        setEditRequests((rows) => rows.filter((row) => row.section !== result.section));
+      }
+      if (result?.pending) {
+        setClaims((curr) => {
+          const already = curr.some((c) => claimMongoId(c) === claimId && c.pendingEdit);
+          if (!already) setPendingEditClaimCount((count) => count + 1);
+          return curr.map((c) => (claimMongoId(c) === claimId ? { ...c, pendingEdit: true } : c));
+        });
+      }
+      return result;
     },
     [session, selectedClaim, applyClaimFromServer]
   );
+
+  const uploadSelectedEvidence = useCallback(
+    async (kind, file) => {
+      if (!session?.token || !selectedClaim) throw new Error('Not authorized');
+      const claimId = claimMongoId(selectedClaim);
+      const updated = await api.uploadClaimEvidence(session.token, claimId, kind, file);
+      applyClaimFromServer(updated);
+    },
+    [session, selectedClaim, applyClaimFromServer],
+  );
+
+  const decideEditRequest = useCallback(
+    async (requestId, action, note = '') => {
+      if (!session?.token || !selectedClaim) throw new Error('Not authorized');
+      const claimId = claimMongoId(selectedClaim);
+      const result =
+        action === 'reject'
+          ? await api.rejectClaimEdit(session.token, claimId, requestId, note)
+          : await api.approveClaimEdit(session.token, claimId, requestId);
+      if (result?.claim) applyClaimFromServer(result.claim);
+      setEditRequests((rows) => {
+        const next = rows.filter((row) => row.id !== requestId);
+        setClaims((curr) => curr.map((c) => (claimMongoId(c) === claimId ? { ...c, pendingEdit: next.length > 0 } : c)));
+        if (rows.some((row) => row.id === requestId) && next.length === 0) {
+          setPendingEditClaimCount((count) => Math.max(0, count - 1));
+        }
+        return next;
+      });
+    },
+    [session, selectedClaim, applyClaimFromServer],
+  );
+
+  useEffect(() => {
+    if (!session?.token || !selectedClaim) {
+      setEditRequests([]);
+      return undefined;
+    }
+    const claimId = claimMongoId(selectedClaim);
+    if (!claimId) return undefined;
+    let cancelled = false;
+    api
+      .listClaimEditRequests(session.token, claimId)
+      .then((rows) => {
+        if (!cancelled) setEditRequests(rows);
+      })
+      .catch((e) => {
+        if (e instanceof api.ApiAuthError) logout();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.token, selectedClaim, logout]);
 
   const deleteClaimRecord = useCallback(
     async (claimId) => {
@@ -1258,6 +1351,7 @@ function App() {
           setTotalClaims(result.total);
           setTotalPages(result.totalPages);
           setStatusTotals(result.statusTotals);
+          setPendingEditClaimCount(result.pendingEditClaimCount || 0);
         }
       } catch (e) {
         if (!cancelled) {
@@ -1283,6 +1377,7 @@ function App() {
           setTotalClaims(result.total);
           setTotalPages(result.totalPages);
           setStatusTotals(result.statusTotals);
+          setPendingEditClaimCount(result.pendingEditClaimCount || 0);
         })
         .catch((e) => {
           if (e instanceof api.ApiAuthError) logout();
@@ -1794,6 +1889,11 @@ function App() {
                       <p className="mt-0.5 text-2xs text-zinc-500">
                         Use the summary cards above for status, or search below. Click a row to open the case file.
                       </p>
+                      {pendingEditClaimCount > 0 ? (
+                        <p className="mt-1 text-2xs font-semibold text-amber-800">
+                          {pendingEditClaimCount} claim{pendingEditClaimCount === 1 ? '' : 's'} with edits waiting for super admin approval.
+                        </p>
+                      ) : null}
                     </div>
                     {(statusFilter !== 'All' || searchTerm.trim()) ? (
                       <button
@@ -1929,6 +2029,11 @@ function App() {
                                         Buyer PDF
                                       </span>
                                     ) : null}
+                                    {item.pendingEdit ? (
+                                      <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-900">
+                                        Edit pending
+                                      </span>
+                                    ) : null}
                                   </div>
                                   {item.reference ? (
                                     <div className="mt-0.5 flex min-w-0 items-center gap-1">
@@ -1962,7 +2067,7 @@ function App() {
                                   title={item.priority}
                                   aria-hidden
                                 />
-                                <span className="font-mono text-[13px] font-semibold text-zinc-900">{item.plateNumber}</span>
+                                <span className="font-mono text-[13px] font-semibold text-zinc-900">{String(item.plateNumber || '').replace(/\s+/g, '')}</span>
                               </div>
                             </td>
                             <td className="max-w-[200px] px-3 py-2.5">
@@ -2110,6 +2215,9 @@ function App() {
           onSaveQuoteWorkspace={saveQuoteWorkspace}
           onSavePaymentStatus={savePaymentStatus}
           onSaveMemberSubmission={saveMemberSubmission}
+          onUploadEvidence={uploadSelectedEvidence}
+          editRequests={editRequests}
+          onDecideEdit={decideEditRequest}
           onRequestDelete={() => requestDeleteClaim(selectedClaim)}
         />
       )}
@@ -2126,6 +2234,7 @@ function App() {
               setTotalClaims(pageResult.total);
               setTotalPages(pageResult.totalPages);
               setStatusTotals(pageResult.statusTotals);
+              setPendingEditClaimCount(pageResult.pendingEditClaimCount || 0);
               setClaimsError('');
               const created =
                 result?.claim && typeof result.claim === 'object'
@@ -2346,7 +2455,47 @@ function AttentionSummary({ signals, compact = false }) {
   );
 }
 
-function DocumentChecklist({ documents, onViewEvidence }) {
+const CHECKLIST_UPLOADS = {
+  license: [
+    { kind: 'license-front', label: 'Upload front', accept: 'image/jpeg,image/png,image/webp,image/gif' },
+    { kind: 'license-back', label: 'Upload back', accept: 'image/jpeg,image/png,image/webp,image/gif' },
+  ],
+  registration: [{ kind: 'registration', label: 'Upload', accept: 'image/*,.pdf,application/pdf' }],
+  damagePhotos: [{ kind: 'damage-photo', label: 'Upload photo', accept: 'image/jpeg,image/png,image/webp,image/gif' }],
+  damageMap: [{ kind: 'damage-diagram', label: 'Upload diagram', accept: 'image/jpeg,image/png,image/webp,image/gif' }],
+  signature: [{ kind: 'signature', label: 'Upload signature', accept: 'image/png,image/jpeg,image/webp' }],
+  policeReport: [{ kind: 'police-report', label: 'Upload', accept: 'image/*,.pdf,application/pdf' }],
+  taxiAuthority: [{ kind: 'taxi-authority', label: 'Upload', accept: 'image/*,.pdf,application/pdf' }],
+};
+
+function ChecklistFileButton({ label, accept, disabled, onFile }) {
+  const inputRef = useRef(null);
+  return (
+    <>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+        className="inline-flex h-8 items-center rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-2xs font-semibold text-indigo-900 hover:bg-indigo-100 disabled:opacity-60"
+      >
+        {label}
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        className="sr-only"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (file) onFile(file);
+        }}
+      />
+    </>
+  );
+}
+
+function DocumentChecklist({ documents, onViewEvidence, onUpload, uploadBusy = false, uploadError = '' }) {
   const rows = Array.isArray(documents) ? documents : [];
   const required = rows.filter((row) => row.required);
   const missingRequired = required.filter((row) => !row.complete);
@@ -2366,18 +2515,31 @@ function DocumentChecklist({ documents, onViewEvidence }) {
                 {row.detail ? ` - ${row.detail}` : ''}
               </p>
             </div>
-            <span
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-2xs font-semibold ${
-                row.complete
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : row.required
-                    ? 'border-rose-200 bg-rose-50 text-rose-900'
-                    : 'border-zinc-200 bg-zinc-50 text-zinc-600'
-              }`}
-            >
-              {row.complete ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Clock3 className="h-3.5 w-3.5" />}
-              {row.complete ? 'Complete' : row.required ? 'Missing' : 'Optional'}
-            </span>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              {!row.complete && onUpload
+                ? (CHECKLIST_UPLOADS[row.id] || []).map((slot) => (
+                    <ChecklistFileButton
+                      key={slot.kind}
+                      label={slot.label}
+                      accept={slot.accept}
+                      disabled={uploadBusy}
+                      onFile={(file) => onUpload(slot.kind, file)}
+                    />
+                  ))
+                : null}
+              <span
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-2xs font-semibold ${
+                  row.complete
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : row.required
+                      ? 'border-rose-200 bg-rose-50 text-rose-900'
+                      : 'border-zinc-200 bg-zinc-50 text-zinc-600'
+                }`}
+              >
+                {row.complete ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Clock3 className="h-3.5 w-3.5" />}
+                {row.complete ? 'Complete' : row.required ? 'Missing' : 'Optional'}
+              </span>
+            </div>
           </div>
         ))}
       </div>
@@ -2406,6 +2568,9 @@ function DocumentChecklist({ documents, onViewEvidence }) {
           </button>
         ) : null}
       </div>
+      {uploadError ? (
+        <p className="border-b border-rose-100 bg-rose-50 px-4 py-2 text-2xs text-rose-800">{uploadError}</p>
+      ) : null}
       <div className="divide-y divide-zinc-100">
         <section>
           <div className="flex items-center gap-2 px-4 py-2.5">
@@ -2605,11 +2770,16 @@ function ClaimModal({
   onSaveQuoteWorkspace,
   onSavePaymentStatus,
   onSaveMemberSubmission,
+  onUploadEvidence,
+  editRequests = [],
+  onDecideEdit,
   onRequestDelete,
 }) {
   const [tab, setTab] = useState('overview');
   const [memberSubmissionDirty, setMemberSubmissionDirty] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [evidenceBusy, setEvidenceBusy] = useState(false);
+  const [evidenceError, setEvidenceError] = useState('');
   const [priceDraft, setPriceDraft] = useState(() => priceDraftFromClaim(claimItem));
   const [quoteSave, setQuoteSave] = useState('idle');
   const [quoteSaveKind, setQuoteSaveKind] = useState(null);
@@ -2643,6 +2813,18 @@ function ClaimModal({
   const rentalFileInputRef = useRef(null);
   const tabRailRef = useRef(null);
 
+  const uploadEvidenceFile = async (kind, file) => {
+    if (!onUploadEvidence || claimsReadOnly) return;
+    setEvidenceBusy(true);
+    setEvidenceError('');
+    try {
+      await onUploadEvidence(kind, file);
+    } catch (err) {
+      setEvidenceError(err?.message || 'Could not upload that file');
+    } finally {
+      setEvidenceBusy(false);
+    }
+  };
   const openDeleteDialog = () => onRequestDelete?.();
   const confirmLeaveMemberEdit = async () => {
     if (!memberSubmissionDirty) return true;
@@ -3271,9 +3453,18 @@ function ClaimModal({
             </h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <span className="rounded-lg border border-zinc-200/90 bg-zinc-50 px-2 py-1 font-mono text-sm font-semibold text-zinc-800">
-                {claimItem.plateNumber || 'No plate'}
+                {String(claimItem.plateNumber || '').replace(/\s+/g, '') || 'No plate'}
               </span>
               <StatusBadge status={claimItem.status} />
+              {!claimsReadOnly ? (
+                <button
+                  type="button"
+                  onClick={() => void navigateTab('submission')}
+                  className="inline-flex h-8 items-center rounded-lg bg-indigo-600 px-2.5 text-2xs font-semibold text-white shadow-sm transition hover:bg-indigo-500"
+                >
+                  Edit claim form{editRequests.length ? ` (${editRequests.length})` : ''}
+                </button>
+              ) : null}
             </div>
             <p className="mt-2 hidden max-w-4xl truncate text-sm leading-relaxed text-zinc-600 sm:block">{claimItem.summary || 'No summary recorded.'}</p>
           </div>
@@ -3354,6 +3545,9 @@ function ClaimModal({
               <MemberSubmissionPanel
                 claimItem={claimItem}
                 readOnly={claimsReadOnly}
+                role={role}
+                editRequests={editRequests}
+                onDecideEdit={onDecideEdit}
                 onSaveSection={claimsReadOnly ? undefined : onSaveMemberSubmission}
                 onDirtyChange={setMemberSubmissionDirty}
               />
@@ -3414,7 +3608,7 @@ function ClaimModal({
                           onClick={() => void navigateTab('submission')}
                           className="inline-flex h-9 items-center gap-2 rounded-lg bg-indigo-600 px-3 text-2xs font-semibold text-white shadow-sm transition hover:bg-indigo-500"
                         >
-                          Open full submission
+                          Edit claim form{editRequests.length ? ` (${editRequests.length})` : ''}
                         </button>
                         {!claimsReadOnly ? (
                           <button
@@ -3462,7 +3656,13 @@ function ClaimModal({
                   </div>
                 </section>
 
-                <DocumentChecklist documents={caseSignals.documents} onViewEvidence={() => void navigateTab('evidence')} />
+                <DocumentChecklist
+                  documents={caseSignals.documents}
+                  onViewEvidence={() => void navigateTab('evidence')}
+                  onUpload={claimsReadOnly ? undefined : uploadEvidenceFile}
+                  uploadBusy={evidenceBusy}
+                  uploadError={evidenceError}
+                />
 
                 <div className="rounded-xl border border-zinc-200/90 bg-white p-4 shadow-inner">
                   <h3 className="text-[13px] font-semibold text-zinc-900">Reference codes</h3>
@@ -3498,7 +3698,7 @@ function ClaimModal({
                     <SummaryItem label="Status" value={claimItem.status} />
                     <SummaryItem label="Submitted" value={claimItem.submittedAt} />
                     <SummaryItem label="Incident date" value={claimItem.dateOfIncident} />
-                    <SummaryItem label="Plate" value={claimItem.plateNumber} />
+                    <SummaryItem label="Plate" value={String(claimItem.plateNumber || '').replace(/\s+/g, '')} />
                     <SummaryItem
                       label="PDFs on file"
                       value={caseFiles.length ? `${caseFiles.length} PDF${caseFiles.length === 1 ? '' : 's'}` : undefined}
@@ -3544,7 +3744,7 @@ function ClaimModal({
                     items={[
                       ['Owner', data.memberVehicle?.ownerName],
                       ['Driver', claimItem.driverName],
-                      ['Plate', claimItem.plateNumber],
+                      ['Plate', String(claimItem.plateNumber || '').replace(/\s+/g, '')],
                       ['Vehicle', [data.memberVehicle?.make, data.memberVehicle?.model].filter(Boolean).join(' ')],
                       ['Claim type', data.memberVehicle?.claimType],
                     ]}
@@ -3633,7 +3833,13 @@ function ClaimModal({
 
             {tab === 'documents' && (
               <div className="space-y-4">
-                <DocumentChecklist documents={caseSignals.documents} onViewEvidence={() => void navigateTab('evidence')} />
+                <DocumentChecklist
+                  documents={caseSignals.documents}
+                  onViewEvidence={() => void navigateTab('evidence')}
+                  onUpload={claimsReadOnly ? undefined : uploadEvidenceFile}
+                  uploadBusy={evidenceBusy}
+                  uploadError={evidenceError}
+                />
                 <div className="rounded-xl border border-zinc-200/90 bg-white p-4 shadow-inner">
                   <h3 className="text-[13px] font-semibold text-zinc-900">Where to inspect files</h3>
                   <p className="mt-2 text-sm leading-relaxed text-zinc-600">
@@ -4354,7 +4560,7 @@ function ClaimModal({
                         <div className="min-w-0">
                           <h3 className="text-[13px] font-semibold text-zinc-900">Claim form PDF</h3>
                           <p className="mt-0.5 text-2xs leading-relaxed text-zinc-600 sm:text-xs">
-                            Original scanned claim form from admin OCR intake, plus any additional supporting PDFs.
+                            Original scanned claim form from admin intake, plus any additional supporting PDFs.
                             Stored at <span className="font-semibold">{api.apiBase()}</span>
                             <span className="font-mono"> /uploads</span>.
                           </p>

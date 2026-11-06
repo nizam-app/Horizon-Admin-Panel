@@ -24,6 +24,28 @@ export async function removePartInvoiceFile({ token, claimId, fileId }) {
   }
 }
 
+export async function uploadCashPartInvoice({ token, jobId, file, invoiceNumber }) {
+  if (!file || !token || !jobId) throw new Error('Missing upload context');
+  if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
+    throw new Error('Please upload a PDF invoice.');
+  }
+  const uploaded = await api.uploadCashJobFile(token, jobId, file);
+  if (!uploaded?.id) throw new Error('Upload failed');
+  return {
+    id: newPartInvoiceId(),
+    invoiceNumber: String(invoiceNumber ?? '').trim(),
+    fileId: uploaded.id,
+    fileName: uploaded.name,
+    fileUrl: uploaded.url || uploaded.fileUrl,
+  };
+}
+
+export async function removeCashPartInvoiceFile({ token, jobId, fileId }) {
+  if (token && fileId && jobId) {
+    await api.deleteCashJobFile(token, jobId, fileId);
+  }
+}
+
 export function catalogLinkSnapshot(part) {
   if (part?._linkCompany != null || part?._linkPartName != null) {
     return {

@@ -102,105 +102,21 @@ function ChecklistToggle({ label, checked, onChange }) {
   );
 }
 
-function SectionSaveBar({ saveState, onSave, onReset, dirty, errorMessage }) {
-  const isSaving = saveState === 'saving';
-  const isSaved = saveState === 'saved';
-  const isError = saveState === 'error' || Boolean(errorMessage);
-
-  return (
-    <div className="mt-4 space-y-3 border-t border-zinc-100 pt-4">
-      {errorMessage ? (
-        <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs leading-relaxed text-rose-800">
-          {errorMessage}
-        </p>
-      ) : null}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-2xs text-zinc-500">
-          {dirty ? 'You have unsaved changes' : 'This section is up to date'}
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          {isSaved && (
-            <span className="inline-flex items-center gap-1 text-2xs font-semibold text-emerald-700">
-              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
-              Saved successfully
-            </span>
-          )}
-          {isError && !errorMessage ? (
-            <span className="text-2xs font-semibold text-rose-600">Save failed</span>
-          ) : null}
-          {dirty && onReset ? (
-            <button
-              type="button"
-              onClick={onReset}
-              disabled={isSaving}
-              className="inline-flex h-9 items-center rounded-lg border border-zinc-200 bg-white px-3 text-2xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-60"
-            >
-              Discard changes
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={onSave}
-            disabled={isSaving || !dirty}
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-2xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {isSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} /> : null}
-            {isSaving ? 'Saving…' : 'Save changes'}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function EditSection({
-  sectionId,
-  title,
-  description,
-  children,
-  saveState,
-  dirty,
-  onSave,
-  onReset,
-  errorMessage,
-  isOpen,
-  onToggle,
-}) {
-  if (!isOpen) return null;
+function EditSection({ sectionId, title, description, children, dirty }) {
   return (
     <section id={`edit-section-${sectionId}`} className="overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-inner">
-      <button
-        type="button"
-        onClick={isOpen ? undefined : onToggle}
-        className="flex w-full items-start justify-between gap-3 border-b border-zinc-100 bg-zinc-50/50 px-4 py-3 text-left sm:px-5"
-      >
+      <div className="flex items-start justify-between gap-3 border-b border-zinc-100 bg-zinc-50/50 px-4 py-3 sm:px-5">
         <div>
           <h3 className="text-[13px] font-semibold text-zinc-900">{title}</h3>
           {description ? <p className="mt-1 text-2xs leading-relaxed text-zinc-500">{description}</p> : null}
         </div>
-        <div className="flex shrink-0 items-center gap-2 pt-0.5">
-          {dirty ? (
-            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900">
-              Unsaved
-            </span>
-          ) : null}
-          <span className="text-zinc-400">{isOpen ? '▾' : '▸'}</span>
-        </div>
-      </button>
-      {isOpen ? (
-        <>
-          <div className="px-4 py-4 sm:px-5">{children}</div>
-          <div className="px-4 pb-4 sm:px-5">
-            <SectionSaveBar
-              saveState={saveState}
-              dirty={dirty}
-              onSave={onSave}
-              onReset={onReset}
-              errorMessage={errorMessage}
-            />
-          </div>
-        </>
-      ) : null}
+        {dirty ? (
+          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900">
+            Unsaved
+          </span>
+        ) : null}
+      </div>
+      <div className="px-4 py-4 sm:px-5">{children}</div>
     </section>
   );
 }
@@ -466,15 +382,14 @@ function useSectionSave(onSaveSection, baseline) {
       setErrors((e) => ({ ...e, [section]: '' }));
       try {
         const payload = prepareSectionForSave(section, draft, baseline);
-        await onSaveSection(section, payload);
-        setStates((s) => ({ ...s, [section]: 'saved' }));
-        window.setTimeout(() => {
-          setStates((s) => (s[section] === 'saved' ? { ...s, [section]: 'idle' } : s));
-        }, 3000);
+        const result = await onSaveSection(section, payload);
+        setStates((s) => ({ ...s, [section]: result?.pending ? 'pending' : 'saved' }));
+        return result;
       } catch (err) {
         const msg = err?.message ? String(err.message) : 'Could not save. Check your connection and try again.';
         setErrors((e) => ({ ...e, [section]: msg }));
         setStates((s) => ({ ...s, [section]: 'error' }));
+        throw err;
       }
     },
     [onSaveSection, baseline],
@@ -504,13 +419,15 @@ function emptyParty() {
   };
 }
 
-export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyChange }) {
+export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyChange, requiresApproval = false }) {
   const { payload } = submissionSource(claimItem);
   const syncKey = submissionSyncKey(claimItem);
   const [loadedKey, setLoadedKey] = useState(syncKey);
   const [baseline, setBaseline] = useState(() => buildAllSubmissionDrafts(claimItem));
-  const [openSection, setOpenSection] = useState('memberVehicle');
-  const { states, errors, save } = useSectionSave(onSaveSection, baseline);
+  const [activeSection, setActiveSection] = useState('memberVehicle');
+  const [bulkState, setBulkState] = useState('idle');
+  const [bulkError, setBulkError] = useState('');
+  const { errors, save } = useSectionSave(onSaveSection, baseline);
 
   const [checklistDraft, setChecklistDraft] = useState(() => baseline.checklist);
   const [mvDraft, setMvDraft] = useState(() => baseline.memberVehicle);
@@ -551,11 +468,36 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
   );
 
   const scrollToSection = (id) => {
-    setOpenSection(id);
+    setActiveSection(id);
     window.requestAnimationFrame(() => {
       document.getElementById(`edit-section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   };
+
+  const currentDrafts = () => ({
+    checklist: checklistDraft,
+    memberVehicle: mvDraft,
+    driver: driverDraft,
+    incident: incidentDraft,
+    damage: damageDraft,
+    otherParties: partiesDraft,
+    witnessDetails: witnessDraft,
+    declaration: declDraft,
+  });
+
+  const draftForSave = (section, drafts) => {
+    if (section === 'otherParties') return { otherParties: drafts.otherParties };
+    if (section === 'witnessDetails') return { witnessDetails: drafts.witnessDetails };
+    return drafts[section];
+  };
+
+  const anyDirty = Object.values(dirty).some(Boolean);
+  useEffect(() => {
+    onDirtyChange?.(anyDirty);
+  }, [anyDirty, onDirtyChange]);
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
 
   if (!payload) {
     return (
@@ -570,36 +512,47 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
     : '';
 
   const { src } = submissionSource(claimItem);
-  const anyDirty = Object.values(dirty).some(Boolean);
-  useEffect(() => {
-    onDirtyChange?.(anyDirty);
-  }, [anyDirty, onDirtyChange]);
-  useEffect(() => {
-    return () => onDirtyChange?.(false);
-  }, [onDirtyChange]);
-  const mergedSaveState = (...sections) => {
-    if (sections.some((section) => states[section] === 'saving')) return 'saving';
-    if (sections.some((section) => states[section] === 'error')) return 'error';
-    if (sections.some((section) => states[section] === 'saved')) return 'saved';
-    return 'idle';
+  const discardAll = () => {
+    setChecklistDraft(baseline.checklist);
+    setMvDraft(baseline.memberVehicle);
+    setDriverDraft(baseline.driver);
+    setIncidentDraft(baseline.incident);
+    setDamageDraft(baseline.damage);
+    setPartiesDraft(baseline.otherParties);
+    setWitnessDraft(baseline.witnessDetails);
+    setDeclDraft(baseline.declaration);
+    setBulkState('idle');
+    setBulkError('');
   };
-  const mergedError = (...sections) => sections.map((section) => errors[section]).find(Boolean) || '';
-  const saveVehicleSection = async () => {
-    if (dirty.memberVehicle) await save('memberVehicle', mvDraft);
-    if (dirty.checklist) await save('checklist', checklistDraft);
+  const saveAll = async () => {
+    const drafts = currentDrafts();
+    const sections = SECTION_NAV.map((item) => item.id).filter((id) => dirty[id]);
+    if (!sections.length) return;
+    setBulkState('saving');
+    setBulkError('');
+    let pending = false;
+    try {
+      for (const section of sections) {
+        const result = await save(section, draftForSave(section, drafts));
+        if (result?.pending) pending = true;
+      }
+      setBaseline(drafts);
+      setBulkState(pending ? 'pending' : 'saved');
+    } catch (err) {
+      setBulkState('error');
+      setBulkError(err?.message ? String(err.message) : 'Could not save. Check your connection and try again.');
+    }
   };
-  const saveDriverSection = async () => {
-    if (dirty.driver) await save('driver', driverDraft);
-    if (dirty.checklist) await save('checklist', checklistDraft);
-  };
+  const sectionError = Object.values(errors).find(Boolean) || bulkError;
 
   return (
     <div className="space-y-5">
       <div className="rounded-xl border border-indigo-200/90 bg-indigo-50/60 px-4 py-3.5">
         <p className="text-sm font-medium text-indigo-950">Edit member submission</p>
         <p className="mt-1 text-2xs leading-relaxed text-indigo-900/80">
-          Open a section below, make your changes, then click <strong>Save changes</strong>. Only the open section needs
-          saving — other tabs and PDF export update automatically after each save.
+          {requiresApproval
+            ? 'Change any part of the claim form, then send it for approval. The live claim stays as it is until a super admin approves.'
+            : 'Change any part of the claim form, then save. Super admin edits apply immediately.'}
         </p>
         {anyDirty ? (
           <p className="mt-2 text-2xs font-medium text-amber-900">Some sections have unsaved changes.</p>
@@ -613,7 +566,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
             type="button"
             onClick={() => scrollToSection(item.id)}
             className={`rounded-lg px-2.5 py-1.5 text-2xs font-semibold transition ${
-              openSection === item.id
+              activeSection === item.id
                 ? 'bg-indigo-600 text-white'
                 : dirty[item.id]
                   ? 'bg-amber-50 text-amber-900 ring-1 ring-amber-200'
@@ -630,13 +583,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
         sectionId="checklist"
         title="Checklist & documents"
         description="Checklist flags, excess/repair references, and uploaded documents."
-        isOpen={openSection === 'checklist'}
-        onToggle={() => setOpenSection((s) => (s === 'checklist' ? '' : 'checklist'))}
-        saveState={states.checklist}
-        errorMessage={errors.checklist}
         dirty={dirty.checklist}
-        onReset={() => setChecklistDraft(baseline.checklist)}
-        onSave={() => save('checklist', checklistDraft)}
       >
         <div className="grid gap-2 sm:grid-cols-2">
           {Object.entries(CHECKLIST_LABELS).map(([key, label]) => (
@@ -660,21 +607,12 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
       <EditSection
         sectionId="memberVehicle"
         title="Member & vehicle"
-        isOpen={openSection === 'memberVehicle'}
-        onToggle={() => setOpenSection((s) => (s === 'memberVehicle' ? '' : 'memberVehicle'))}
-        saveState={mergedSaveState('memberVehicle', 'checklist')}
-        errorMessage={mergedError('memberVehicle', 'checklist')}
         dirty={dirty.memberVehicle || dirty.checklist}
-        onReset={() => {
-          setMvDraft(baseline.memberVehicle);
-          setChecklistDraft(baseline.checklist);
-        }}
-        onSave={saveVehicleSection}
       >
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <TextInput label="Member number" value={mvDraft.memberNumber} onChange={(v) => setMvDraft((d) => ({ ...d, memberNumber: v }))} />
           <TextInput label="Claim type" value={mvDraft.claimType} onChange={(v) => setMvDraft((d) => ({ ...d, claimType: v }))} />
-          <TextInput label="Plate number" value={mvDraft.plateNumber} onChange={(v) => setMvDraft((d) => ({ ...d, plateNumber: v }))} />
+          <TextInput label="Plate number" value={String(mvDraft.plateNumber || '').replace(/\s+/g, '')} onChange={(v) => setMvDraft((d) => ({ ...d, plateNumber: v.replace(/\s+/g, '') }))} />
           <TextInput label="Make" value={mvDraft.make} onChange={(v) => setMvDraft((d) => ({ ...d, make: v }))} />
           <TextInput label="Model" value={mvDraft.model} onChange={(v) => setMvDraft((d) => ({ ...d, model: v }))} />
           <TextInput label="Kilometers" value={mvDraft.kilometers} onChange={(v) => setMvDraft((d) => ({ ...d, kilometers: v }))} />
@@ -693,16 +631,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
       <EditSection
         sectionId="driver"
         title="Driver"
-        isOpen={openSection === 'driver'}
-        onToggle={() => setOpenSection((s) => (s === 'driver' ? '' : 'driver'))}
-        saveState={mergedSaveState('driver', 'checklist')}
-        errorMessage={mergedError('driver', 'checklist')}
         dirty={dirty.driver || dirty.checklist}
-        onReset={() => {
-          setDriverDraft(baseline.driver);
-          setChecklistDraft(baseline.checklist);
-        }}
-        onSave={saveDriverSection}
       >
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <TextInput label="Full name" value={driverDraft.name || [driverDraft.firstName, driverDraft.lastName].filter(Boolean).join(' ')} onChange={(v) => setDriverDraft((d) => ({ ...d, name: v }))} />
@@ -739,13 +668,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
       <EditSection
         sectionId="incident"
         title="Incident"
-        isOpen={openSection === 'incident'}
-        onToggle={() => setOpenSection((s) => (s === 'incident' ? '' : 'incident'))}
-        saveState={states.incident}
-        errorMessage={errors.incident}
         dirty={dirty.incident}
-        onReset={() => setIncidentDraft(baseline.incident)}
-        onSave={() => save('incident', incidentDraft)}
       >
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <TextInput label="Date" type="date" value={incidentDraft.date} onChange={(v) => setIncidentDraft((d) => ({ ...d, date: v }))} />
@@ -777,13 +700,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
       <EditSection
         sectionId="damage"
         title="Damage & towing"
-        isOpen={openSection === 'damage'}
-        onToggle={() => setOpenSection((s) => (s === 'damage' ? '' : 'damage'))}
-        saveState={states.damage}
-        errorMessage={errors.damage}
         dirty={dirty.damage}
-        onReset={() => setDamageDraft(baseline.damage)}
-        onSave={() => save('damage', damageDraft)}
       >
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <YesNoSelect label="Claiming damage" value={damageDraft.claimingDamage} onChange={(v) => setDamageDraft((d) => ({ ...d, claimingDamage: v }))} />
@@ -804,13 +721,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
         sectionId="otherParties"
         title="Other parties"
         description="Add, edit, or remove other vehicles involved."
-        isOpen={openSection === 'otherParties'}
-        onToggle={() => setOpenSection((s) => (s === 'otherParties' ? '' : 'otherParties'))}
-        saveState={states.otherParties}
-        errorMessage={errors.otherParties}
         dirty={dirty.otherParties}
-        onReset={() => setPartiesDraft(baseline.otherParties)}
-        onSave={() => save('otherParties', { otherParties: partiesDraft })}
       >
         {partiesDraft.length === 0 ? (
           <p className="rounded-lg border border-dashed border-zinc-200 bg-zinc-50 px-3 py-6 text-center text-sm text-zinc-500">No other parties recorded</p>
@@ -826,7 +737,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
               </div>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {[['plateNumber', 'Plate'], ['driverName', 'Driver'], ['make', 'Make'], ['model', 'Model'], ['color', 'Colour'], ['mobile', 'Mobile'], ['email', 'Email'], ['licenceNumber', 'Licence no.'], ['insuranceCompany', 'Insurance'], ['claimNumber', 'Claim no.']].map(([field, lbl]) => (
-                  <TextInput key={field} label={lbl} value={party[field]} onChange={(v) => setPartiesDraft((rows) => rows.map((row, i) => (i === index ? { ...row, [field]: v } : row)))} />
+                  <TextInput key={field} label={lbl} value={field === 'plateNumber' ? String(party[field] || '').replace(/\s+/g, '') : party[field]} onChange={(v) => setPartiesDraft((rows) => rows.map((row, i) => (i === index ? { ...row, [field]: field === 'plateNumber' ? v.replace(/\s+/g, '') : v } : row)))} />
                 ))}
               </div>
               <TextArea label="Owner details" className="mt-3" value={party.ownerDetails} onChange={(v) => setPartiesDraft((rows) => rows.map((row, i) => (i === index ? { ...row, ownerDetails: v } : row)))} />
@@ -846,13 +757,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
       <EditSection
         sectionId="witnessDetails"
         title="Witnesses"
-        isOpen={openSection === 'witnessDetails'}
-        onToggle={() => setOpenSection((s) => (s === 'witnessDetails' ? '' : 'witnessDetails'))}
-        saveState={states.witnessDetails}
-        errorMessage={errors.witnessDetails}
         dirty={dirty.witnessDetails}
-        onReset={() => setWitnessDraft(baseline.witnessDetails)}
-        onSave={() => save('witnessDetails', { witnessDetails: witnessDraft })}
       >
         <div className="grid gap-5 lg:grid-cols-2">
           {witnessDraft.map((w, index) => (
@@ -873,13 +778,7 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
         sectionId="declaration"
         title="Declaration"
         description="Update declaration text fields. Signature image is preserved from the original submission."
-        isOpen={openSection === 'declaration'}
-        onToggle={() => setOpenSection((s) => (s === 'declaration' ? '' : 'declaration'))}
-        saveState={states.declaration}
-        errorMessage={errors.declaration}
         dirty={dirty.declaration}
-        onReset={() => setDeclDraft(baseline.declaration)}
-        onSave={() => save('declaration', declDraft)}
       >
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-sm">
@@ -890,14 +789,65 @@ export function MemberSubmissionEditPanel({ claimItem, onSaveSection, onDirtyCha
           <TextInput label="Print name" value={declDraft.typedName} onChange={(v) => setDeclDraft((d) => ({ ...d, typedName: v }))} />
           <TextInput label="Date signed" type="date" value={declDraft.date} onChange={(v) => setDeclDraft((d) => ({ ...d, date: v }))} />
         </div>
-        {declDraft.signatureDataUrl?.startsWith('data:image/') ? (
-          <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50 p-3">
-            <p className={labelClass}>Signature (read-only)</p>
-            <img src={declDraft.signatureDataUrl} alt="Signature" className="mt-2 max-h-24 rounded border border-zinc-200 bg-white object-contain" />
-          </div>
-        ) : null}
+        {(() => {
+          const dataUrl = String(declDraft.signatureDataUrl || '');
+          const preview = declDraft.signatureUrl || (dataUrl.startsWith('data:image/') && !dataUrl.startsWith('data:image/svg') ? dataUrl : '');
+          if (!preview) return null;
+          return (
+            <div className="mt-4 rounded-xl border border-zinc-200 bg-zinc-50 p-3">
+              <p className={labelClass}>Signature (read-only)</p>
+              <img src={resolveFileHref(preview)} alt="Signature" className="mt-2 max-h-24 rounded border border-zinc-200 bg-white object-contain" />
+            </div>
+          );
+        })()}
       </EditSection>
 
+      <div className="sticky bottom-0 z-10 rounded-xl border border-zinc-200 bg-white/95 p-3 shadow-lg backdrop-blur-sm">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-zinc-900">
+              {anyDirty ? 'Unsaved claim form changes' : 'Claim form is up to date'}
+            </p>
+            <p className="mt-0.5 text-2xs leading-relaxed text-zinc-500">
+              {requiresApproval
+                ? 'Sending asks a super admin to approve. The live claim stays unchanged.'
+                : 'Saving writes these changes to the live claim immediately.'}
+            </p>
+            {sectionError ? <p className="mt-1 text-xs text-rose-700">{sectionError}</p> : null}
+            {!anyDirty && bulkState === 'pending' ? (
+              <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-amber-800">
+                <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
+                Sent for approval. The live claim is unchanged.
+              </p>
+            ) : null}
+            {!anyDirty && bulkState === 'saved' ? (
+              <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
+                Saved.
+              </p>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={discardAll}
+              disabled={!anyDirty || bulkState === 'saving'}
+              className="inline-flex h-9 items-center rounded-lg border border-zinc-200 bg-white px-3 text-2xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveAll()}
+              disabled={!anyDirty || bulkState === 'saving'}
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-2xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {bulkState === 'saving' ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} /> : null}
+              {bulkState === 'saving' ? 'Saving…' : requiresApproval ? 'Send for approval' : 'Save'}
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
