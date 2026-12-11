@@ -511,6 +511,60 @@ export async function deleteCashJobFile(token, jobId, fileId) {
   return data;
 }
 
+export async function createQuotePart(token, body) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/quotes`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+    body: JSON.stringify(body),
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function getQuotePart(token, id) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/quotes/${encodeURIComponent(id)}`, {
+    headers: { Accept: 'application/json', ...authHdr(token) },
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function patchQuotePart(token, id, body) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/quotes/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...authHdr(token) },
+    body: JSON.stringify(body),
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function uploadQuoteFile(token, id, file) {
+  const fd = new FormData();
+  fd.append('pdf', file, file.name);
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/quotes/${encodeURIComponent(id)}/file`, {
+    method: 'POST',
+    headers: { ...authHdr(token) },
+    body: fd,
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data.part;
+}
+
+export async function deleteQuotePart(token, id) {
+  const res = await fetch(`${requireApiBase()}/v1/admin/parts/quotes/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json', ...authHdr(token) },
+  });
+  const data = await parseJson(res);
+  await handlePartsResponse(res, data);
+  return data;
+}
+
 export async function deletePartLine(token, claimId, partId) {
   const res = await fetch(
     `${requireApiBase()}/v1/admin/parts/${encodeURIComponent(claimId)}/${encodeURIComponent(partId)}`,

@@ -10,6 +10,7 @@ import {
   Pencil,
   Plus,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import * as api from '../api.js';
@@ -81,7 +82,167 @@ const PAGE_SIZE = 25;
 const tableActionBtn =
   'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-2xs font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60';
 
+function blankQuote() {
+  return {
+    linkType: 'cash',
+    customerName: '',
+    vehicle: '',
+    supplier: '',
+    quoteDate: new Date().toLocaleDateString('en-CA'),
+    partName: '',
+    quotePrice: '',
+    quoteNo: '',
+    quoteFile: null,
+    quoteFileId: '',
+    quoteFileName: '',
+    quoteFileUrl: '',
+    collectedBy: '',
+  };
+}
+
+function quoteHasFile(values) {
+  return values?.quoteFile instanceof File || Boolean(String(values?.quoteFileId || '').trim());
+}
+
+function quoteFieldsFromRow(row, { clearLine = false } = {}) {
+  const file = row?.quoteFile && typeof row.quoteFile === 'object' ? row.quoteFile : {};
+  return {
+    linkType: row?.linkType === 'claim' ? 'claim' : 'cash',
+    customerName: row?.customerName || '',
+    vehicle: row?.plateNumber || '',
+    supplier: row?.supplier || '',
+    quoteDate: row?.orderDate || '',
+    partName: clearLine ? '' : row?.partName || '',
+    quotePrice: clearLine ? '' : row?.amount ?? '',
+    quoteNo: '',
+    quoteFile: null,
+    quoteFileId: clearLine ? '' : file.id || '',
+    quoteFileName: clearLine ? '' : file.name || '',
+    quoteFileUrl: clearLine ? '' : file.url || file.fileUrl || '',
+    collectedBy: row?.collectedBy || '',
+  };
+}
+
+function pickedQuotePdf(current, file) {
+  return { ...current, quoteFile: file, quoteFileName: file.name, quoteFileUrl: '' };
+}
+
+function quotePriceOk(value) {
+  const n = Number(String(value ?? '').replace(/,/g, ''));
+  return String(value ?? '').trim() !== '' && Number.isFinite(n) && n >= 0;
+}
+
+function quoteReadyValues(values, claimReady) {
+  if (!values) return false;
+  const linked = values.linkType === 'claim'
+    ? Boolean(claimReady)
+    : Boolean(String(values.customerName || '').trim() && String(values.vehicle || '').trim());
+  return linked
+    && String(values.supplier || '').trim()
+    && String(values.quoteDate || '').trim()
+    && String(values.partName || '').trim()
+    && quotePriceOk(values.quotePrice)
+    && quoteHasFile(values)
+    && String(values.collectedBy || '').trim();
+}
+
+function quotePayload(values, claimId) {
+  return {
+    linkType: values.linkType === 'claim' ? 'claim' : 'cash',
+    claimId: values.linkType === 'claim' ? claimId : '',
+    customerName: values.customerName,
+    vehicle: values.vehicle,
+    supplier: values.supplier,
+    quoteDate: values.quoteDate,
+    partName: values.partName,
+    quotePrice: values.quotePrice,
+    collectedBy: values.collectedBy,
+  };
+}
+
+function QuoteJobFields({ values, onChange, onFile, claimSlot }) {
+  const set = (key) => (event) => onChange(key, event.target.value);
+  return (
+    <div className="space-y-4">
+      <label className="block sm:max-w-xs">
+        <span className={labelClass}>For</span>
+        <select className={`${purchaseInputClass} mt-1`} value={values.linkType} onChange={set('linkType')}>
+          <option value="cash">Cash job</option>
+          <option value="claim">Claim job</option>
+        </select>
+      </label>
+      {values.linkType === 'claim' ? (
+        claimSlot
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className={labelClass}>Name</span>
+            <input className={`${purchaseInputClass} mt-1`} value={values.customerName} onChange={set('customerName')} placeholder="Customer name" />
+          </label>
+          <label className="block">
+            <span className={labelClass}>Vehicle</span>
+            <input className={`${purchaseInputClass} mt-1`} value={values.vehicle} onChange={set('vehicle')} placeholder="Plate or vehicle" />
+          </label>
+        </div>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block">
+          <span className={labelClass}>Supplier name</span>
+          <input className={`${purchaseInputClass} mt-1`} value={values.supplier} onChange={set('supplier')} placeholder="Supplier name" />
+        </label>
+        <label className="block">
+          <span className={labelClass}>Quote date</span>
+          <input type="date" className={`${purchaseInputClass} mt-1`} value={values.quoteDate} onChange={set('quoteDate')} />
+        </label>
+        <label className="block">
+          <span className={labelClass}>Parts name</span>
+          <input className={`${purchaseInputClass} mt-1`} value={values.partName} onChange={set('partName')} placeholder="Parts name" />
+        </label>
+        <label className="block">
+          <span className={labelClass}>Quote price (AUD)</span>
+          <input className={`${purchaseInputClass} mt-1 font-mono`} inputMode="decimal" value={values.quotePrice} onChange={set('quotePrice')} placeholder="0.00" />
+        </label>
+        <div className="block">
+          <span className={labelClass}>Quote no</span>
+          <label className="mt-1 inline-flex h-9 cursor-pointer items-center justify-center gap-2 rounded-lg border border-indigo-600 bg-indigo-600 px-4 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700">
+            <Upload className="h-4 w-4" strokeWidth={2} />
+            {quoteHasFile(values) ? 'Replace PDF' : 'Upload PDF'}
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              className="sr-only"
+              onChange={(event) => {
+                const file = event.target.files?.[0] || null;
+                event.target.value = '';
+                if (file) onFile(file);
+              }}
+            />
+          </label>
+          {values.quoteFileName ? (
+            <p className="mt-1 truncate text-2xs text-zinc-600">
+              {values.quoteFileUrl ? (
+                <a href={api.resolveClaimFileHref(values.quoteFileUrl)} target="_blank" rel="noreferrer" className="text-indigo-700 underline">
+                  {values.quoteFileName}
+                </a>
+              ) : (
+                values.quoteFileName
+              )}
+            </p>
+          ) : (
+            <p className="mt-1 text-2xs text-zinc-500">PDF only</p>
+          )}
+        </div>
+        <label className="block">
+          <span className={labelClass}>Collected by</span>
+          <input className={`${purchaseInputClass} mt-1`} value={values.collectedBy} onChange={set('collectedBy')} placeholder="Staff name" />
+        </label>
+      </div>
+    </div>
+  );
+}
+
 function claimIdDisplay(row) {
+  if (row?.jobType === 'quote') return 'Quote';
   if (row?.jobType === 'cash') return 'Cash';
   const ref = claimRefLabel(row);
   if (ref && ref !== '—') return ref;
@@ -227,6 +388,8 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   const [cashName, setCashName] = useState('');
   const [cashVehicle, setCashVehicle] = useState('');
   const [cashJobId, setCashJobId] = useState('');
+  const [quote, setQuote] = useState(() => blankQuote());
+  const [editQuote, setEditQuote] = useState(() => blankQuote());
   const [editCashName, setEditCashName] = useState('');
   const [editCashVehicle, setEditCashVehicle] = useState('');
 
@@ -271,7 +434,9 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
 
   useEffect(() => {
     const id = normalizeClaimLookupKey(addClaimId);
-    if (!addOpen || addMode !== 'claim' || !token || !id) {
+    const wantsClaim = (addOpen && (addMode === 'claim' || (addMode === 'quote' && quote.linkType === 'claim')))
+      || (editOpen && editRow?.jobType === 'quote' && editQuote.linkType === 'claim');
+    if (!wantsClaim || !token || !id) {
       setAddClaimPreview(null);
       setAddClaimResolvedId('');
       setAddClaimLookup('idle');
@@ -306,7 +471,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
       cancelled = true;
       clearTimeout(t);
     };
-  }, [addOpen, addMode, addClaimId, token]);
+  }, [addOpen, addMode, quote.linkType, editOpen, editRow?.jobType, editQuote.linkType, addClaimId, token]);
 
   const openEditModal = async (row) => {
     if (!canEdit) return;
@@ -316,9 +481,30 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     setEditDraft(normalizePartRow(row.part || {}));
     setEditCashName(row.jobType === 'cash' ? row.customerName || '' : '');
     setEditCashVehicle(row.jobType === 'cash' ? row.plateNumber || '' : '');
+    if (row.jobType === 'quote') {
+      setEditQuote(quoteFieldsFromRow(row));
+      if (row.linkType === 'claim' && row.claimId) {
+        setAddClaimId(row.claimId);
+        setAddClaimResolvedId(row.claimId);
+        setAddClaimLookup('valid');
+        setAddClaimPreview({
+          plateNumber: row.plateNumber || '',
+          customerName: row.customerName || '',
+          reference: claimRefLabel(row),
+        });
+      } else {
+        setAddClaimId('');
+        setAddClaimResolvedId('');
+        setAddClaimLookup('idle');
+        setAddClaimPreview(null);
+        setAddClaimRef('');
+      }
+    }
     setEditOpen(true);
     try {
-      const detail = row.jobType === 'cash'
+      const detail = row.jobType === 'quote'
+        ? await api.getQuotePart(token, row.jobId)
+        : row.jobType === 'cash'
         ? await api.getCashPartLine(token, row.jobId, row.partId)
         : (await api.getPartLine(token, row.claimId, row.partId)).part;
       setEditRow(detail);
@@ -327,6 +513,9 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         setEditCashName(detail.customerName || '');
         setEditCashVehicle(detail.plateNumber || '');
       }
+      if (detail?.jobType === 'quote') {
+        setEditQuote(quoteFieldsFromRow(detail));
+      }
     } catch (e) {
       setError(useHrLoadError(e, onAuthError));
     }
@@ -334,20 +523,31 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
 
   const saveEdit = async () => {
     if (!editRow || !canEdit) return;
-    const { valid, errors } = validatePartLineDraft(editDraft);
-    if (!valid) {
-      setEditFieldErrors(errors);
-      return;
+    if (editRow.jobType !== 'quote') {
+      const { valid, errors } = validatePartLineDraft(editDraft);
+      if (!valid) {
+        setEditFieldErrors(errors);
+        return;
+      }
     }
     if (editRow.jobType === 'cash' && (!editCashName.trim() || !editCashVehicle.trim())) {
       await alertWarning('Enter the customer name and vehicle for this cash job.');
+      return;
+    }
+    if (editRow.jobType === 'quote' && !quoteReadyValues(editQuote, editQuote.linkType === 'claim' ? addClaimLookup === 'valid' && addClaimResolvedId : true)) {
+      await alertWarning('Fill the quote fields before saving.');
       return;
     }
     setEditFieldErrors(null);
     setEditBusy(true);
     try {
       const body = api.mapPartsForApi([{ ...editDraft, id: editRow.partId }])[0];
-      if (editRow.jobType === 'cash') {
+      if (editRow.jobType === 'quote') {
+        await api.patchQuotePart(token, editRow.jobId, quotePayload(editQuote, addClaimResolvedId));
+        if (editQuote.quoteFile instanceof File) {
+          await api.uploadQuoteFile(token, editRow.jobId, editQuote.quoteFile);
+        }
+      } else if (editRow.jobType === 'cash') {
         await api.patchCashPartLine(token, editRow.jobId, editRow.partId, {
           ...body,
           customerName: editCashName.trim(),
@@ -369,10 +569,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   const removeLine = async () => {
     if (!editRow || !superCrud) return;
     const cash = editRow.jobType === 'cash';
-    if (!(await confirmDialog(cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
+    const quoteLine = editRow.jobType === 'quote';
+    if (!(await confirmDialog(quoteLine ? 'Delete this quote?' : cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
     setEditBusy(true);
     try {
-      if (cash) await api.deleteCashPartLine(token, editRow.jobId, editRow.partId);
+      if (quoteLine) await api.deleteQuotePart(token, editRow.jobId);
+      else if (cash) await api.deleteCashPartLine(token, editRow.jobId, editRow.partId);
       else await api.deletePartLine(token, editRow.claimId, editRow.partId);
       setEditOpen(false);
       setEditRow(null);
@@ -387,10 +589,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   const deleteRowInline = async (row) => {
     if (!superCrud) return;
     const cash = row.jobType === 'cash';
-    if (!(await confirmDialog(cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
+    const quoteLine = row.jobType === 'quote';
+    if (!(await confirmDialog(quoteLine ? 'Delete this quote?' : cash ? 'Delete this cash job part line?' : 'Delete this part line from the claim?', 'Delete part line?'))) return;
     setEditBusy(true);
     try {
-      if (cash) await api.deleteCashPartLine(token, row.jobId, row.partId);
+      if (quoteLine) await api.deleteQuotePart(token, row.jobId);
+      else if (cash) await api.deleteCashPartLine(token, row.jobId, row.partId);
       else await api.deletePartLine(token, row.claimId, row.partId);
       await load();
     } catch (e) {
@@ -419,13 +623,32 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
     setAddFieldErrors(null);
     if (mode === 'cash') clearClaimAdd();
     else clearCashAdd();
+    setQuote(blankQuote());
   };
 
   const openAddModal = (seedRow = null) => {
     setAddClaimLookup('idle');
     setAddClaimResolvedId('');
     setAddInvoiceNumber('');
-    if (seedRow?.jobType === 'cash') {
+    if (seedRow?.jobType === 'quote') {
+      setAddMode('quote');
+      clearCashAdd();
+      setQuote(quoteFieldsFromRow(seedRow, { clearLine: true }));
+      if (seedRow.linkType === 'claim' && seedRow.claimId) {
+        setAddClaimId(seedRow.claimId);
+        setAddClaimResolvedId(seedRow.claimId);
+        setAddClaimLookup('valid');
+        setAddClaimRef(claimRefLabel(seedRow));
+        setAddClaimPreview({
+          plateNumber: seedRow.plateNumber || '',
+          customerName: seedRow.customerName || '',
+          reference: claimRefLabel(seedRow),
+        });
+      } else {
+        clearClaimAdd();
+      }
+      setAddDraft(newPartLine());
+    } else if (seedRow?.jobType === 'cash') {
       setAddMode('cash');
       clearClaimAdd();
       setCashName(seedRow.customerName || '');
@@ -445,6 +668,27 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         reference: claimRefLabel(seedRow),
       });
       setAddDraft(newPartLineFromSharedContext(extractPartSharedContext(registryRowAsPart(seedRow))));
+    } else if (lastAddSession?.mode === 'quote') {
+      setAddMode('quote');
+      clearCashAdd();
+      setQuote({
+        ...(lastAddSession.quote || blankQuote()),
+        partName: '',
+        quotePrice: '',
+        quoteFile: null,
+        quoteFileId: '',
+        quoteFileName: '',
+        quoteFileUrl: '',
+      });
+      if (lastAddSession.quote?.linkType === 'claim' && lastAddSession.claimId) {
+        setAddClaimId(lastAddSession.claimId);
+        setAddClaimResolvedId(lastAddSession.claimId);
+        setAddClaimLookup('valid');
+        setAddClaimRef(lastAddSession.claimRef || '');
+      } else {
+        clearClaimAdd();
+      }
+      setAddDraft(newPartLine());
     } else if (lastAddSession?.mode === 'cash' && lastAddSession.jobId) {
       setAddMode('cash');
       clearClaimAdd();
@@ -490,7 +734,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   };
 
   const submitAdd = async ({ addAnother = false } = {}) => {
-    if (addMode === 'cash') {
+    if (addMode === 'quote') {
+      if (!quoteReadyValues(quote, addClaimLookup === 'valid' && addClaimResolvedId)) {
+        await alertWarning('Fill the quote fields before adding.');
+        return;
+      }
+    } else if (addMode === 'cash') {
       if (!cashName.trim() || !cashVehicle.trim()) {
         await alertWarning('Enter the customer name and vehicle for this cash job.');
         return;
@@ -508,10 +757,12 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         return;
       }
     }
-    const { valid, errors } = validatePartLineDraft(addDraft);
-    if (!valid) {
-      setAddFieldErrors(errors);
-      return;
+    if (addMode !== 'quote') {
+      const { valid, errors } = validatePartLineDraft(addDraft);
+      if (!valid) {
+        setAddFieldErrors(errors);
+        return;
+      }
     }
     setAddFieldErrors(null);
     setAddBusy(true);
@@ -522,7 +773,23 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
       };
       const body = api.mapPartsForApi([draftForApi])[0];
       const shared = extractPartSharedContext(addDraft);
-      if (addMode === 'cash') {
+      if (addMode === 'quote') {
+        const created = await api.createQuotePart(token, quotePayload(quote, addClaimResolvedId));
+        if (quote.quoteFile instanceof File) {
+          try {
+            await api.uploadQuoteFile(token, created.jobId, quote.quoteFile);
+          } catch (uploadErr) {
+            await api.deleteQuotePart(token, created.jobId).catch(() => {});
+            throw uploadErr;
+          }
+        }
+        setLastAddSession({
+          mode: 'quote',
+          claimId: quote.linkType === 'claim' ? addClaimResolvedId : '',
+          claimRef: addClaimRef,
+          quote,
+        });
+      } else if (addMode === 'cash') {
         const created = cashJobId
           ? await api.addCashPartLine(token, cashJobId, body)
           : await api.createCashPartJob(token, {
@@ -565,7 +832,19 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
         });
       }
       if (addAnother) {
-        setAddDraft(newPartLineFromSharedContext(shared));
+        if (addMode === 'quote') {
+          setQuote((current) => ({
+            ...current,
+            partName: '',
+            quotePrice: '',
+            quoteFile: null,
+            quoteFileId: '',
+            quoteFileName: '',
+            quoteFileUrl: '',
+          }));
+        } else {
+          setAddDraft(newPartLineFromSharedContext(shared));
+        }
         setAddInvoiceNumber('');
         await load();
       } else {
@@ -689,7 +968,9 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
   };
 
   const addClaimReady = Boolean(addClaimId.trim() && addClaimLookup === 'valid' && addClaimResolvedId);
-  const addReady = addMode === 'cash'
+  const addReady = addMode === 'quote'
+    ? quoteReadyValues(quote, addClaimReady)
+    : addMode === 'cash'
     ? Boolean(cashName.trim() && cashVehicle.trim() && validatePartLineDraft(addDraft).valid)
     : addClaimReady;
 
@@ -863,7 +1144,11 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                     <td className="px-3 py-2.5 text-xs text-zinc-600">{row.orderDate || '—'}</td>
                     <td className="px-3 py-2.5 text-xs text-zinc-600">{row.tentativeReceivedDate || '—'}</td>
                     <td className="px-3 py-2.5">
-                      <PartStatusBadge status={row.status} />
+                      {row.jobType === 'quote' ? (
+                        <span className="inline-flex rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-2xs font-semibold text-indigo-900">Quote</span>
+                      ) : (
+                        <PartStatusBadge status={row.status} />
+                      )}
                     </td>
                     <td className="px-3 py-2.5 text-2xs text-zinc-600">
                       {row.hasInvoice ? `Yes (${row.invoiceCount || 1})` : 'No'}
@@ -935,7 +1220,38 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   Fix required fields below before saving.
                 </div>
               ) : null}
-              {editRow.jobType === 'cash' ? (
+              {editRow.jobType === 'quote' ? (
+                <QuoteJobFields
+                  values={editQuote}
+                  onChange={(key, value) => setEditQuote((current) => ({ ...current, [key]: value }))}
+                  onFile={(file) => {
+                    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) {
+                      alertWarning('Please upload a PDF.');
+                      return;
+                    }
+                    setEditQuote((current) => pickedQuotePdf(current, file));
+                  }}
+                  claimSlot={
+                    <ClaimContextCard
+                      reference={addClaimRef || addClaimPreview?.reference || ''}
+                      plateNumber={addClaimPreview?.plateNumber}
+                      customerName={addClaimPreview?.customerName}
+                      mongoId={addClaimId}
+                      mongoEditable
+                      claimInputInvalid={addClaimLookup === 'invalid'}
+                      claimLookupLoading={addClaimLookup === 'loading'}
+                      onMongoIdChange={(value) => {
+                        setAddClaimId(value);
+                        if (!String(value).trim()) {
+                          setAddClaimRef('');
+                          setAddClaimResolvedId('');
+                          setAddClaimLookup('idle');
+                        }
+                      }}
+                    />
+                  }
+                />
+              ) : editRow.jobType === 'cash' ? (
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="block">
                     <span className={labelClass}>Name</span>
@@ -954,6 +1270,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   mongoId={editRow.claimId}
                 />
               )}
+              {editRow.jobType === 'quote' ? null : (
               <PartLineFields
                 part={editDraft}
                 token={token}
@@ -994,10 +1311,11 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   );
                 }}
               />
+              )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 p-4">
               <div className="flex flex-wrap gap-2">
-                {onOpenClaim && editRow.jobType !== 'cash' ? (
+                {onOpenClaim && editRow.claimId && editRow.jobType !== 'cash' ? (
                   <button
                     type="button"
                     className={hrSecondaryBtn}
@@ -1038,7 +1356,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
           <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-sheet-lg">
             <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-3">
               <h3 className="font-display text-base font-semibold text-zinc-950">
-                {addMode === 'cash' ? 'Add part to cash job' : 'Add part to claim'}
+                {addMode === 'quote' ? 'Add quote' : addMode === 'cash' ? 'Add part to cash job' : 'Add part to claim'}
               </h3>
               <button type="button" onClick={() => setAddOpen(false)} className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100">
                 <X className="h-5 w-5" />
@@ -1050,7 +1368,7 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   Fix required fields below before adding.
                 </div>
               ) : null}
-              <div className="grid grid-cols-2 gap-2 rounded-xl bg-zinc-100 p-1">
+              <div className="grid grid-cols-3 gap-2 rounded-xl bg-zinc-100 p-1">
                 <button
                   type="button"
                   onClick={() => switchAddMode('claim')}
@@ -1065,8 +1383,46 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                 >
                   Cash job
                 </button>
+                <button
+                  type="button"
+                  onClick={() => switchAddMode('quote')}
+                  className={`h-9 rounded-lg text-2xs font-semibold ${addMode === 'quote' ? 'bg-white text-zinc-950 shadow-sm' : 'text-zinc-600'}`}
+                >
+                  Quote
+                </button>
               </div>
-              {addMode === 'cash' ? (
+              {addMode === 'quote' ? (
+                <QuoteJobFields
+                  values={quote}
+                  onChange={(key, value) => setQuote((current) => ({ ...current, [key]: value }))}
+                  onFile={(file) => {
+                    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) {
+                      alertWarning('Please upload a PDF.');
+                      return;
+                    }
+                    setQuote((current) => pickedQuotePdf(current, file));
+                  }}
+                  claimSlot={
+                    <ClaimContextCard
+                      reference={addClaimRef || addClaimPreview?.reference || ''}
+                      plateNumber={addClaimPreview?.plateNumber}
+                      customerName={addClaimPreview?.customerName}
+                      mongoId={addClaimId}
+                      mongoEditable
+                      claimInputInvalid={addClaimLookup === 'invalid'}
+                      claimLookupLoading={addClaimLookup === 'loading'}
+                      onMongoIdChange={(value) => {
+                        setAddClaimId(value);
+                        if (!String(value).trim()) {
+                          setAddClaimRef('');
+                          setAddClaimResolvedId('');
+                          setAddClaimLookup('idle');
+                        }
+                      }}
+                    />
+                  }
+                />
+              ) : addMode === 'cash' ? (
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="block">
                     <span className={labelClass}>Name</span>
@@ -1106,6 +1462,8 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   }}
                 />
               )}
+              {addMode === 'quote' ? null : (
+              <>
               <section
                 className={`rounded-xl border border-zinc-200/90 p-4 ${addRepeatContext ? 'border-indigo-200/50 bg-indigo-50/20' : 'bg-zinc-50/30'}`}
               >
@@ -1173,6 +1531,8 @@ export function PartsManagementPanel({ token, sessionRole, onAuthError, onOpenCl
                   />
                 </div>
               </section>
+              </>
+              )}
             </div>
             <div className="flex flex-wrap justify-end gap-2 border-t border-zinc-100 p-4">
               <button type="button" className={hrSecondaryBtn} onClick={() => setAddOpen(false)}>Cancel</button>
